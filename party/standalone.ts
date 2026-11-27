@@ -4,14 +4,25 @@ import ScrabbleServer from './index';
 import type * as Party from 'partykit/server';
 
 const PORT = parseInt(process.env.PORT || '1999', 10);
+const ROOM_IDLE_TTL_MS = 10 * 60 * 1000;
 
-// In-memory rooms
-const rooms = new Map<string, { server: ScrabbleServer; connections: Set<Party.Connection> }>();
+interface RoomEntry {
+	server: ScrabbleServer;
+	connections: Set<Party.Connection>;
+	cleanupTimer: ReturnType<typeof setTimeout> | null;
+}
 
-function getOrCreateRoom(roomId: string) {
+const rooms = new Map<string, RoomEntry>();
+
+function getOrCreateRoom(roomId: string): RoomEntry {
 	const normalizedId = roomId.toUpperCase();
-	if (rooms.has(normalizedId)) {
-		return rooms.get(normalizedId)!;
+	const existing = rooms.get(normalizedId);
+	if (existing) {
+		if (existing.cleanupTimer) {
+			clearTimeout(existing.cleanupTimer);
+			existing.cleanupTimer = null;
+		}
+		return existing;
 	}
 
 	const connections = new Set<Party.Connection>();
@@ -34,13 +45,12 @@ function getOrCreateRoom(roomId: string) {
 	};
 
 	const server = new ScrabbleServer(mockParty);
-	const roomObj = { server, connections };
+	const roomObj: RoomEntry = { server, connections, cleanupTimer: null };
 	rooms.set(normalizedId, roomObj);
 	return roomObj;
 }
 
 const httpServer = createServer((req, res) => {
-	// Enable CORS
 	res.setHeader('Access-Control-Allow-Origin', '*');
 	res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
 	res.setHeader('Access-Control-Allow-Headers', '*');
@@ -61,21 +71,27 @@ const httpServer = createServer((req, res) => {
 	res.end('Not Found');
 });
 
-const wss = new WebSocketServer({ noServer: true });
+const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
 
 httpServer.on('upgrade', (request, socket, head) => {
-	const url = new URL(request.url || '', `http://${request.headers.host}`);
-	// Path pattern: /parties/main/:roomId or /party/:roomId or /:roomId
-	const segments = url.pathname.split('/').filter(Boolean);
-	const roomId = segments[segments.length - 1] || 'DEFAULT';
+	try {
+		const host = request.headers.host || 'localhost';
+		const url = new URL(request.url || '/', `http://${host}`);
+		const segments = url.pathname.split('/').filter(Boolean);
+		const roomId = segments[segments.length - 1] || 'DEFAULT';
 
-	wss.handleUpgrade(request, socket, head, (ws) => {
-		wss.emit('connection', ws, request, roomId);
-	});
+		wss.handleUpgrade(request, socket, head, (ws) => {
+			wss.emit('connection', ws, request, roomId);
+		});
+	} catch {
+		socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
+		socket.destroy();
+	}
 });
 
-wss.on('connection', (ws: WebSocket, request, roomId: string) => {
-	const room = getOrCreateRoom(roomId);
+wss.on('connection', (ws: WebSocket, _request, roomId: string) => {
+	const normalizedId = roomId.toUpperCase();
+	const room = getOrCreateRoom(normalizedId);
 	const connId = `conn_${Math.random().toString(36).slice(2, 9)}`;
 
 	let connState: any = {};
@@ -99,23 +115,33 @@ wss.on('connection', (ws: WebSocket, request, roomId: string) => {
 	};
 
 	room.connections.add(connection);
-	room.server.onConnect?.(connection, { request } as any);
 
 	ws.on('message', (data) => {
 		const messageStr = data.toString();
 		room.server.onMessage(messageStr, connection);
 	});
 
-	ws.on('close', () => {
+	let closed = false;
+	const cleanup = () => {
+		if (closed) return;
+		closed = true;
 		room.connections.delete(connection);
 		room.server.onClose?.(connection);
-		if (room.connections.size === 0) {
-			// Room clean up after 10 minutes of inactivity if desired
-		}
-	});
 
+		if (room.connections.size === 0 && !room.cleanupTimer) {
+			room.cleanupTimer = setTimeout(() => {
+				if (room.connections.size === 0) {
+					room.server.destroy();
+					rooms.delete(normalizedId);
+				}
+			}, ROOM_IDLE_TTL_MS);
+		}
+	};
+
+	ws.on('close', cleanup);
 	ws.on('error', (err) => {
-		console.error(`WebSocket error in room ${roomId}:`, err);
+		console.error(`WebSocket error in room ${normalizedId}:`, err);
+		cleanup();
 	});
 });
 

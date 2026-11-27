@@ -11,24 +11,53 @@ import {
 	createEmptyBoard,
 	createFreshTileBag,
 	RACK_CAPACITY,
+	BOARD_SIZE,
 	getCellMultiplier
 } from '../src/lib/engine/board-constants';
 import { validateAndScoreMove, checkWordsInDictionary } from '../src/lib/engine/validator';
-import { getDictionary } from './dictionary-loader';
+import { getDictionary, getWordsByLength } from './dictionary-loader';
 import { findBestBotMove } from '../src/lib/engine/bot';
+
+const CHALLENGE_TIMEOUT_MS = 30_000;
+const MAX_HISTORY_ITEMS = 150;
+const EMOTE_COOLDOWN_MS = 800;
 
 export default class ScrabbleServer implements Party.Server {
 	party: Party.Party;
 	state: GameState;
-	dictionary: Set<string>;
 	connPlayerMap: Map<string, string> = new Map();
-	botTimeout: any = null;
-	turnTimeout: any = null;
+	playerTokens: Record<string, string> = {};
+	botTimeout: ReturnType<typeof setTimeout> | null = null;
+	turnTimeout: ReturnType<typeof setTimeout> | null = null;
+	challengeTimeout: ReturnType<typeof setTimeout> | null = null;
+	lastEmoteAt: Map<string, number> = new Map();
+	onStateChange?: () => void;
 
 	constructor(party: Party.Party) {
 		this.party = party;
-		this.dictionary = getDictionary();
 		this.state = this.getInitialState();
+	}
+
+	private getDict(): Set<string> {
+		return getDictionary();
+	}
+
+	private generateId(prefix: string): string {
+		if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+			return `${prefix}_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+		}
+		return `${prefix}_${Math.random().toString(36).slice(2, 14)}`;
+	}
+
+	private isHostPlayer(playerId: string): boolean {
+		return Boolean(playerId && (this.state.players[playerId]?.isHost || this.state.playerOrder[0] === playerId));
+	}
+
+	private pushHistory(item: GameState['moveHistory'][number]) {
+		this.state.moveHistory.unshift(item);
+		if (this.state.moveHistory.length > MAX_HISTORY_ITEMS) {
+			this.state.moveHistory.length = MAX_HISTORY_ITEMS;
+		}
 	}
 
 	getInitialState(): GameState {
@@ -49,12 +78,16 @@ export default class ScrabbleServer implements Party.Server {
 			allowDeadlock: true, // default true (Tournament Stalemate)
 			challengeMode: false, // default false (Automatic mode), true = Challenge mode
 			draftPlacements: [], // live realtime preview of opponent drafting
-			turnStartTime: Date.now()
+			lastMoveCoords: [],
+			turnStartTime: Date.now(),
+			pendingChallenge: null
 		};
 	}
 
-	onConnect(conn: Party.Connection, ctx: Party.ConnectionContext) {
-		// Connected
+	destroy() {
+		this.clearTurnTimer();
+		this.clearBotTimer();
+		this.clearChallengeTimer();
 	}
 
 	onClose(conn: Party.Connection) {
@@ -63,10 +96,9 @@ export default class ScrabbleServer implements Party.Server {
 
 		if (playerId && this.state.players[playerId]) {
 			const isStillConnected = [...this.connPlayerMap.values()].some((pid) => pid === playerId);
-			if (!isStillConnected) {
+			if (!isStillConnected && this.state.players[playerId].isConnected) {
 				this.state.players[playerId].isConnected = false;
 
-				// Notify other player if during playing match
 				if (this.state.status === 'PLAYING') {
 					for (const c of this.party.getConnections()) {
 						if (c.id !== conn.id) {
@@ -87,6 +119,10 @@ export default class ScrabbleServer implements Party.Server {
 	onMessage(message: string, sender: Party.Connection) {
 		try {
 			const data = JSON.parse(message) as ClientMessage;
+			if (!data || typeof data.type !== 'string') {
+				this.sendError(sender, 'Invalid message format');
+				return;
+			}
 			this.handleClientMessage(data, sender);
 		} catch (err: any) {
 			this.sendError(sender, err?.message || 'Invalid format');
@@ -94,17 +130,27 @@ export default class ScrabbleServer implements Party.Server {
 	}
 
 	handleClientMessage(msg: ClientMessage, conn: Party.Connection) {
-		const senderId = (conn.state?.playerId as string) || this.connPlayerMap.get(conn.id) || msg.playerId || '';
+		if (msg.type === 'JOIN') {
+			this.handleJoin(msg.name, msg.playerId, msg.reconnectToken, conn);
+			return;
+		}
+
+		// Never fall back to client-supplied msg.playerId for authenticated actions.
+		const senderId = (conn.state?.playerId as string) || this.connPlayerMap.get(conn.id) || '';
+		if (!senderId) {
+			this.sendError(conn, 'Not authenticated in room.');
+			return;
+		}
 
 		switch (msg.type) {
-			case 'JOIN':
-				this.handleJoin(msg.name, msg.playerId, conn);
-				break;
 			case 'CHANGE_NAME':
 				this.handleNameChange(msg.name, senderId, conn);
 				break;
 			case 'ADD_BOT':
 				this.handleAddBot(senderId, conn);
+				break;
+			case 'REMOVE_BOT':
+				this.handleRemoveBot(senderId, conn);
 				break;
 			case 'SET_TIMER':
 				this.handleSetTimer(msg.seconds, senderId, conn);
@@ -151,63 +197,60 @@ export default class ScrabbleServer implements Party.Server {
 		}
 	}
 
-	handleJoin(name: string, requestedPlayerId: string | undefined, conn: Party.Connection) {
-		let cleanName = (name || 'Player').trim().slice(0, 20);
-		let playerId = requestedPlayerId;
+	handleJoin(
+		name: string,
+		requestedPlayerId: string | undefined,
+		reconnectToken: string | undefined,
+		conn: Party.Connection
+	) {
+		let cleanName = (typeof name === 'string' ? name : 'Player').trim().slice(0, 20) || 'Player';
 
-		// 1. Reconnecting existing player by ID
-		if (playerId && this.state.players[playerId]) {
-			this.state.players[playerId].name = cleanName || this.state.players[playerId].name;
-			this.state.players[playerId].isConnected = true;
-			conn.setState({ playerId });
-			this.connPlayerMap.set(conn.id, playerId);
+		// 1. Reconnect existing human player ONLY with matching secret reconnectToken
+		if (
+			requestedPlayerId &&
+			requestedPlayerId !== 'bot_ai' &&
+			this.state.players[requestedPlayerId] &&
+			reconnectToken &&
+			this.playerTokens[requestedPlayerId] === reconnectToken
+		) {
+			const existing = this.state.players[requestedPlayerId];
+			const wasConnected = existing.isConnected;
+			existing.isConnected = true;
 
-			if (this.state.status === 'PLAYING') {
+			if (this.state.status === 'LOBBY' && typeof name === 'string' && name.trim()) {
+				const otherPlayers = Object.values(this.state.players).filter((p) => p.id !== requestedPlayerId);
+				let nextName = cleanName;
+				if (otherPlayers.some((p) => p.name.toLowerCase() === nextName.toLowerCase())) {
+					nextName = `${nextName} 2`.slice(0, 20);
+				}
+				existing.name = nextName;
+			}
+
+			conn.setState({ playerId: requestedPlayerId });
+			this.connPlayerMap.set(conn.id, requestedPlayerId);
+
+			if (!wasConnected && this.state.status === 'PLAYING') {
 				for (const c of this.party.getConnections()) {
 					if (c.id !== conn.id) {
-						this.sendNotification(c, `✅ ${cleanName} reconnected`, 'success');
+						this.sendNotification(c, `✅ ${existing.name} reconnected`, 'success');
 					}
 				}
 			}
 
-			this.syncSender(conn, playerId);
 			this.broadcastState();
 			return;
 		}
 
-		// 2. Fallback: Reconnecting disconnected player by name match
-		const disconnectedMatch = Object.values(this.state.players).find(
-			(p) => p.name.toLowerCase() === cleanName.toLowerCase() && !p.isConnected
-		);
-		if (disconnectedMatch) {
-			const restoredId = disconnectedMatch.id;
-			this.state.players[restoredId].isConnected = true;
-			conn.setState({ playerId: restoredId });
-			this.connPlayerMap.set(conn.id, restoredId);
-
-			if (this.state.status === 'PLAYING') {
-				for (const c of this.party.getConnections()) {
-					if (c.id !== conn.id) {
-						this.sendNotification(c, `✅ ${cleanName} reconnected`, 'success');
-					}
-				}
-			}
-
-			this.syncSender(conn, restoredId);
-			this.broadcastState();
-			return;
-		}
-
-		// 3. Joining as player 1 (Host) or player 2
+		// 2. Join as new Player 1 (Host) or Player 2 if a seat is open
 		const currentCount = this.state.playerOrder.length;
 		if (currentCount < 2) {
-			playerId = playerId || `p_${Math.random().toString(36).slice(2, 9)}`;
+			const playerId = this.generateId('p');
+			const token = this.generateId('tok');
 			const isHost = currentCount === 0;
 
 			const existingPlayers = Object.values(this.state.players);
-			const nameExists = existingPlayers.some((p) => p.name.toLowerCase() === cleanName.toLowerCase());
-			if (nameExists) {
-				cleanName = `${cleanName} 2`;
+			if (existingPlayers.some((p) => p.name.toLowerCase() === cleanName.toLowerCase())) {
+				cleanName = `${cleanName} 2`.slice(0, 20);
 			}
 
 			const newPlayer: Player = {
@@ -217,10 +260,10 @@ export default class ScrabbleServer implements Party.Server {
 				score: 0,
 				isHost,
 				isConnected: true,
-				consecutivePasses: 0,
-				invalidAttempts: 0
+				consecutivePasses: 0
 			};
 
+			this.playerTokens[playerId] = token;
 			this.state.players[playerId] = newPlayer;
 			this.state.playerOrder.push(playerId);
 			conn.setState({ playerId });
@@ -232,11 +275,11 @@ export default class ScrabbleServer implements Party.Server {
 				}
 			}
 
-			this.syncSender(conn, playerId);
 			this.broadcastState();
 		} else {
-			// Spectator mode
-			const spectatorId = playerId || `spec_${Math.random().toString(36).slice(2, 9)}`;
+			// 3. Spectator mode (room already full)
+			const existingSpecId = (conn.state?.playerId as string) || this.connPlayerMap.get(conn.id);
+			const spectatorId = existingSpecId?.startsWith('spec_') ? existingSpecId : this.generateId('spec');
 			conn.setState({ playerId: spectatorId });
 			this.connPlayerMap.set(conn.id, spectatorId);
 			this.syncSender(conn, spectatorId);
@@ -245,9 +288,8 @@ export default class ScrabbleServer implements Party.Server {
 	}
 
 	handleAddBot(senderId: string, conn: Party.Connection) {
-		const isHost = this.state.players[senderId]?.isHost || this.state.playerOrder[0] === senderId;
-		if (!isHost || this.state.status !== 'LOBBY') return;
-		if (this.state.playerOrder.length >= 2) return;
+		if (!this.isHostPlayer(senderId) || this.state.status !== 'LOBBY') return;
+		if (this.state.playerOrder.length >= 2 || this.state.players['bot_ai']) return;
 
 		const botId = 'bot_ai';
 		const botPlayer: Player = {
@@ -258,8 +300,7 @@ export default class ScrabbleServer implements Party.Server {
 			isHost: false,
 			isConnected: true,
 			isBot: true,
-			consecutivePasses: 0,
-			invalidAttempts: 0
+			consecutivePasses: 0
 		};
 
 		this.state.players[botId] = botPlayer;
@@ -273,14 +314,28 @@ export default class ScrabbleServer implements Party.Server {
 		this.broadcastState();
 	}
 
-	handleNameChange(name: string, senderId: string, conn: Party.Connection) {
+	handleRemoveBot(senderId: string, _conn: Party.Connection) {
+		if (!this.isHostPlayer(senderId) || this.state.status !== 'LOBBY') return;
+		if (!this.state.players['bot_ai']) return;
+
+		delete this.state.players['bot_ai'];
+		this.state.playerOrder = this.state.playerOrder.filter((pid) => pid !== 'bot_ai');
+
+		for (const c of this.party.getConnections()) {
+			this.sendNotification(c, '🤖 ScrabbleBot removed from lobby', 'info');
+		}
+
+		this.broadcastState();
+	}
+
+	handleNameChange(name: string, senderId: string, _conn: Party.Connection) {
 		if (this.state.status !== 'LOBBY') return;
-		let cleanName = (name || 'Player').trim().slice(0, 20);
+		let cleanName = (typeof name === 'string' ? name : 'Player').trim().slice(0, 20);
 		if (!cleanName || !this.state.players[senderId]) return;
 
 		const otherPlayers = Object.values(this.state.players).filter((p) => p.id !== senderId);
 		if (otherPlayers.some((p) => p.name.toLowerCase() === cleanName.toLowerCase())) {
-			cleanName = `${cleanName} 2`;
+			cleanName = `${cleanName} 2`.slice(0, 20);
 		}
 
 		const oldName = this.state.players[senderId].name;
@@ -294,9 +349,56 @@ export default class ScrabbleServer implements Party.Server {
 	}
 
 	handleDraftMove(placements: PlacedTileMove[], senderId: string, conn: Party.Connection) {
-		if (this.state.status !== 'PLAYING' || this.state.turnPlayerId !== senderId) return;
-		this.state.draftPlacements = placements || [];
-		this.broadcastState();
+		if (
+			this.state.status !== 'PLAYING' ||
+			this.state.turnPlayerId !== senderId ||
+			this.state.pendingChallenge
+		) {
+			return;
+		}
+		if (!Array.isArray(placements) || placements.length > RACK_CAPACITY) return;
+
+		const sanitized: PlacedTileMove[] = [];
+		for (const p of placements) {
+			if (
+				!p ||
+				!Number.isInteger(p.row) ||
+				!Number.isInteger(p.col) ||
+				p.row < 0 ||
+				p.row >= BOARD_SIZE ||
+				p.col < 0 ||
+				p.col >= BOARD_SIZE ||
+				!p.tile ||
+				typeof p.tile.id !== 'string' ||
+				typeof p.tile.letter !== 'string'
+			) {
+				return;
+			}
+			sanitized.push({
+				row: p.row,
+				col: p.col,
+				tile: {
+					id: p.tile.id.slice(0, 32),
+					letter: p.tile.letter.slice(0, 1).toUpperCase(),
+					value: Number.isFinite(p.tile.value) ? Math.max(0, Math.min(10, p.tile.value)) : 0,
+					isBlank: Boolean(p.tile.isBlank),
+					...(p.tile.isBlank && typeof p.tile.assignedLetter === 'string'
+						? { assignedLetter: p.tile.assignedLetter.slice(0, 1).toUpperCase() }
+						: {})
+				}
+			});
+		}
+
+		this.state.draftPlacements = sanitized;
+
+		// Send lightweight DRAFT_UPDATE ONLY to other connections (breaks feedback loop).
+		const msg: ServerMessage = { type: 'DRAFT_UPDATE', placements: sanitized };
+		const serialized = JSON.stringify(msg);
+		for (const c of this.party.getConnections()) {
+			if (c.id !== conn.id) {
+				c.send(serialized);
+			}
+		}
 	}
 
 	handleLeaveGame(senderId: string, conn: Party.Connection) {
@@ -304,6 +406,7 @@ export default class ScrabbleServer implements Party.Server {
 		if (!leavingPlayer) return;
 
 		this.connPlayerMap.delete(conn.id);
+		delete this.playerTokens[senderId];
 
 		if (this.state.status === 'PLAYING') {
 			const otherPlayerId = this.state.playerOrder.find((pid) => pid !== senderId);
@@ -311,9 +414,13 @@ export default class ScrabbleServer implements Party.Server {
 			this.state.status = 'FINISHED';
 			this.state.winnerId = otherPlayerId || null;
 			this.state.draftPlacements = [];
+			this.state.pendingChallenge = null;
+			this.state.lastMoveCoords = [];
 			this.clearTurnTimer();
+			this.clearBotTimer();
+			this.clearChallengeTimer();
 
-			this.state.moveHistory.unshift({
+			this.pushHistory({
 				id: `leave_${Date.now()}`,
 				playerId: leavingPlayer.id,
 				playerName: leavingPlayer.name,
@@ -335,11 +442,13 @@ export default class ScrabbleServer implements Party.Server {
 			delete this.state.players[senderId];
 			this.state.playerOrder = this.state.playerOrder.filter((pid) => pid !== senderId);
 
-			if (leavingPlayer.isHost && this.state.playerOrder.length > 0) {
-				const newHostId = this.state.playerOrder[0];
-				if (this.state.players[newHostId]) {
-					this.state.players[newHostId].isHost = true;
-				}
+			// Never promote bot_ai to Host; remove bot if no human remains.
+			const remainingHumanId = this.state.playerOrder.find((pid) => !this.state.players[pid]?.isBot);
+			if (!remainingHumanId && this.state.players['bot_ai']) {
+				delete this.state.players['bot_ai'];
+				this.state.playerOrder = this.state.playerOrder.filter((pid) => pid !== 'bot_ai');
+			} else if (leavingPlayer.isHost && remainingHumanId && this.state.players[remainingHumanId]) {
+				this.state.players[remainingHumanId].isHost = true;
 			}
 
 			for (const c of this.party.getConnections()) {
@@ -352,27 +461,25 @@ export default class ScrabbleServer implements Party.Server {
 		this.broadcastState();
 	}
 
-	handleSetTimer(seconds: number, senderId: string, conn: Party.Connection) {
-		const isHost = this.state.players[senderId]?.isHost || this.state.playerOrder[0] === senderId;
-		if (!isHost || this.state.status !== 'LOBBY') {
+	handleSetTimer(seconds: number, senderId: string, _conn: Party.Connection) {
+		if (!this.isHostPlayer(senderId) || this.state.status !== 'LOBBY') {
 			return;
 		}
-		this.state.timerDuration = Math.max(0, Math.min(300, seconds));
+		if (typeof seconds !== 'number' || !Number.isFinite(seconds)) return;
+		this.state.timerDuration = Math.max(0, Math.min(300, Math.round(seconds)));
 		this.broadcastState();
 	}
 
-	handleSetDeadlock(enabled: boolean, senderId: string, conn: Party.Connection) {
-		const isHost = this.state.players[senderId]?.isHost || this.state.playerOrder[0] === senderId;
-		if (!isHost || this.state.status !== 'LOBBY') {
+	handleSetDeadlock(enabled: boolean, senderId: string, _conn: Party.Connection) {
+		if (!this.isHostPlayer(senderId) || this.state.status !== 'LOBBY') {
 			return;
 		}
 		this.state.allowDeadlock = Boolean(enabled);
 		this.broadcastState();
 	}
 
-	handleSetChallengeMode(enabled: boolean, senderId: string, conn: Party.Connection) {
-		const isHost = this.state.players[senderId]?.isHost || this.state.playerOrder[0] === senderId;
-		if (!isHost || this.state.status !== 'LOBBY') {
+	handleSetChallengeMode(enabled: boolean, senderId: string, _conn: Party.Connection) {
+		if (!this.isHostPlayer(senderId) || this.state.status !== 'LOBBY') {
 			return;
 		}
 		this.state.challengeMode = Boolean(enabled);
@@ -402,9 +509,23 @@ export default class ScrabbleServer implements Party.Server {
 		}
 	}
 
+	clearBotTimer() {
+		if (this.botTimeout) {
+			clearTimeout(this.botTimeout);
+			this.botTimeout = null;
+		}
+	}
+
+	clearChallengeTimer() {
+		if (this.challengeTimeout) {
+			clearTimeout(this.challengeTimeout);
+			this.challengeTimeout = null;
+		}
+	}
+
 	resetTurnTimer() {
 		this.clearTurnTimer();
-		if (this.state.status !== 'PLAYING' || this.state.timerDuration <= 0) return;
+		if (this.state.status !== 'PLAYING' || this.state.timerDuration <= 0 || this.state.pendingChallenge) return;
 
 		const currentTurnId = this.state.turnPlayerId;
 		const currentTurnStart = this.state.turnStartTime;
@@ -412,6 +533,7 @@ export default class ScrabbleServer implements Party.Server {
 		this.turnTimeout = setTimeout(() => {
 			if (
 				this.state.status === 'PLAYING' &&
+				!this.state.pendingChallenge &&
 				this.state.turnPlayerId === currentTurnId &&
 				this.state.turnStartTime === currentTurnStart
 			) {
@@ -420,11 +542,12 @@ export default class ScrabbleServer implements Party.Server {
 		}, this.state.timerDuration * 1000);
 	}
 
-	handleTimerExpired(senderId: string, conn?: Party.Connection) {
-		if (this.state.status !== 'PLAYING' || this.state.timerDuration <= 0) return;
+	handleTimerExpired(senderId: string, _conn?: Party.Connection) {
+		if (this.state.status !== 'PLAYING' || this.state.timerDuration <= 0 || this.state.pendingChallenge) return;
 
-		// If triggered by a client message, strictly verify that the turn duration has elapsed
+		// Only participants or server internal call ('') may trigger expiration.
 		if (senderId !== '') {
+			if (!this.state.players[senderId]) return;
 			const elapsed = Date.now() - this.state.turnStartTime;
 			if (elapsed < this.state.timerDuration * 1000 - 800) {
 				return;
@@ -436,12 +559,11 @@ export default class ScrabbleServer implements Party.Server {
 		const player = this.state.players[this.state.turnPlayerId];
 		if (!player) return;
 
-		player.invalidAttempts = 0;
 		player.consecutivePasses = (player.consecutivePasses || 0) + 1;
 		this.state.consecutivePasses++;
 		this.state.draftPlacements = [];
 
-		this.state.moveHistory.unshift({
+		this.pushHistory({
 			id: `timeout_${Date.now()}`,
 			playerId: player.id,
 			playerName: player.name,
@@ -466,25 +588,31 @@ export default class ScrabbleServer implements Party.Server {
 		this.broadcastState();
 	}
 
-	handleSendEmote(emote: string, senderId: string, conn: Party.Connection) {
+	handleSendEmote(emote: string, senderId: string, _conn: Party.Connection) {
 		const player = this.state.players[senderId];
-		if (!player) return;
+		if (!player || typeof emote !== 'string') return;
+		const cleanEmote = emote.trim().slice(0, 30);
+		if (!cleanEmote) return;
+
+		const now = Date.now();
+		const prev = this.lastEmoteAt.get(senderId) || 0;
+		if (now - prev < EMOTE_COOLDOWN_MS) return;
+		this.lastEmoteAt.set(senderId, now);
 
 		const msg: ServerMessage = {
 			type: 'EMOTE_EVENT',
 			playerId: player.id,
 			playerName: player.name,
-			emote: emote.slice(0, 30)
+			emote: cleanEmote
 		};
-
+		const serialized = JSON.stringify(msg);
 		for (const c of this.party.getConnections()) {
-			c.send(JSON.stringify(msg));
+			c.send(serialized);
 		}
 	}
 
-	handleStartGame(senderId: string, conn: Party.Connection) {
-		const isHost = this.state.players[senderId]?.isHost || this.state.playerOrder[0] === senderId;
-		if (!isHost) {
+	private startNewMatch(senderId: string, conn: Party.Connection) {
+		if (!this.isHostPlayer(senderId)) {
 			this.sendError(conn, 'Only host can start the game.');
 			return;
 		}
@@ -494,7 +622,10 @@ export default class ScrabbleServer implements Party.Server {
 			return;
 		}
 
-		// Initialize clean game state
+		this.clearTurnTimer();
+		this.clearBotTimer();
+		this.clearChallengeTimer();
+
 		const bag = createFreshTileBag();
 		this.state.board = createEmptyBoard();
 		this.state.tileBag = bag;
@@ -502,14 +633,14 @@ export default class ScrabbleServer implements Party.Server {
 		this.state.moveHistory = [];
 		this.state.winnerId = null;
 		this.state.draftPlacements = [];
+		this.state.lastMoveCoords = [];
+		this.state.pendingChallenge = null;
 		this.state.status = 'PLAYING';
 
-		// Deal 7 tiles to each player
 		for (const pid of this.state.playerOrder) {
 			this.state.players[pid].rack = this.drawTiles(RACK_CAPACITY);
 			this.state.players[pid].score = 0;
 			this.state.players[pid].consecutivePasses = 0;
-			this.state.players[pid].invalidAttempts = 0;
 		}
 
 		this.state.remainingBagCount = this.state.tileBag.length;
@@ -520,6 +651,22 @@ export default class ScrabbleServer implements Party.Server {
 		this.resetTurnTimer();
 		this.broadcastState();
 		this.triggerBotTurnIfActive();
+	}
+
+	handleStartGame(senderId: string, conn: Party.Connection) {
+		if (this.state.status !== 'LOBBY') {
+			this.sendError(conn, 'Game has already started.');
+			return;
+		}
+		this.startNewMatch(senderId, conn);
+	}
+
+	handleRestartGame(senderId: string, conn: Party.Connection) {
+		if (this.state.status !== 'FINISHED') {
+			this.sendError(conn, 'Match is still in progress.');
+			return;
+		}
+		this.startNewMatch(senderId, conn);
 	}
 
 	handlePlayMove(placements: PlacedTileMove[], senderId: string, conn?: Party.Connection) {
@@ -541,41 +688,72 @@ export default class ScrabbleServer implements Party.Server {
 		const player = this.state.players[senderId];
 		if (!player) return;
 
+		if (!Array.isArray(placements) || placements.length === 0 || placements.length > RACK_CAPACITY) {
+			if (conn) this.sendError(conn, 'Invalid tile placement count.');
+			return;
+		}
+
 		this.state.draftPlacements = [];
 
-		// Check if board has any locked tiles to determine if it's the first move
-		const isFirstMove = !this.state.board.some((row) => row.some((cell) => cell.isLocked));
-
-		// Verify player actually holds these tiles in their rack
+		// Resolve every placement against server-authoritative rack tiles (prevents value/blank spoofing).
 		const rackCopy = [...player.rack];
+		const authoritativePlacements: PlacedTileMove[] = [];
+
 		for (const p of placements) {
-			const index = rackCopy.findIndex((t) =>
-				p.tile.isBlank ? t.isBlank : t.letter === p.tile.letter
-			);
-			if (index === -1) {
+			if (!p || !p.tile) {
+				if (conn) this.sendError(conn, 'Invalid placement payload.');
+				return;
+			}
+
+			let rackIdx = -1;
+			if (typeof p.tile.id === 'string') {
+				rackIdx = rackCopy.findIndex((t) => t.id === p.tile.id);
+			}
+			if (rackIdx === -1) {
+				const requestedLetter = typeof p.tile.letter === 'string' ? p.tile.letter.toUpperCase() : '';
+				rackIdx = rackCopy.findIndex((t) =>
+					p.tile.isBlank ? Boolean(t.isBlank) : !t.isBlank && t.letter === requestedLetter
+				);
+			}
+
+			if (rackIdx === -1) {
 				if (conn) this.sendError(conn, `Missing tile "${p.tile.letter}" in rack.`);
 				return;
 			}
-			rackCopy.splice(index, 1);
+
+			const [rackTile] = rackCopy.splice(rackIdx, 1);
+			const assignedLetter = rackTile.isBlank
+				? (typeof p.tile.assignedLetter === 'string' ? p.tile.assignedLetter.trim().toUpperCase().slice(0, 1) : '')
+				: undefined;
+
+			authoritativePlacements.push({
+				row: p.row,
+				col: p.col,
+				tile: {
+					id: rackTile.id,
+					letter: rackTile.letter,
+					value: rackTile.isBlank ? 0 : rackTile.value,
+					isBlank: Boolean(rackTile.isBlank),
+					...(rackTile.isBlank ? { assignedLetter } : {})
+				}
+			});
 		}
 
-		// Run Scrabble validation and scoring
-		// If challengeMode is enabled, skip dictionary verification during initial placement
+		const isFirstMove = !this.state.board.some((row) => row.some((cell) => cell.isLocked));
 		const result = validateAndScoreMove(
 			this.state.board,
-			placements,
-			this.dictionary,
+			authoritativePlacements,
+			this.getDict(),
 			isFirstMove,
 			Boolean(this.state.challengeMode)
 		);
 
-		// 1-Strike Rule: If geometry or connectivity (or dictionary in auto mode) is invalid, immediately pass turn
+		// 1-Strike Rule: invalid geometry or (in auto mode) invalid dictionary word passes turn
 		if (!result.valid) {
-			player.invalidAttempts = 0;
 			player.consecutivePasses = (player.consecutivePasses || 0) + 1;
 			this.state.consecutivePasses++;
 
-			this.state.moveHistory.unshift({
+			this.pushHistory({
 				id: `invalid_${Date.now()}`,
 				playerId: player.id,
 				playerName: player.name,
@@ -603,8 +781,8 @@ export default class ScrabbleServer implements Party.Server {
 
 		if (this.state.challengeMode) {
 			// CHALLENGE MODE: Place tiles on board as unverified (isLocked: false) pending challenge
-			for (const p of placements) {
-				const finalLetter = p.tile.isBlank ? (p.tile.assignedLetter?.toUpperCase() || 'A') : p.tile.letter.toUpperCase();
+			for (const p of authoritativePlacements) {
+				const finalLetter = p.tile.isBlank ? (p.tile.assignedLetter || 'A') : p.tile.letter;
 				const placedTile: ScrabbleTile = {
 					id: p.tile.id,
 					letter: finalLetter,
@@ -620,44 +798,54 @@ export default class ScrabbleServer implements Party.Server {
 				};
 			}
 
-			// Remove played tiles from rack (drawn replacements will be added upon challenge resolution)
 			player.rack = rackCopy;
 			player.score += result.totalScore;
 
 			const opponentId = this.state.playerOrder.find((pid) => pid !== senderId) || '';
+			const isBotOpponent = opponentId === 'bot_ai';
 
 			this.state.pendingChallenge = {
 				playerId: player.id,
 				playerName: player.name,
 				challengerId: opponentId,
-				placements,
+				placements: authoritativePlacements,
 				words: result.words.map((w) => ({ word: w.word, score: w.score })),
 				totalScore: result.totalScore,
-				isBingo: result.isBingo
+				isBingo: result.isBingo,
+				...(isBotOpponent ? {} : { expiresAt: Date.now() + CHALLENGE_TIMEOUT_MS })
 			};
 
 			// Pause turn timer during challenge decision window
 			this.clearTurnTimer();
+			this.clearChallengeTimer();
 
-			// If opponent is AI Bot, bot decides immediately
-			if (opponentId === 'bot_ai') {
-				const { allValid } = checkWordsInDictionary(this.state.pendingChallenge.words, this.dictionary);
-				if (this.botTimeout) clearTimeout(this.botTimeout);
+			if (isBotOpponent) {
+				const { allValid } = checkWordsInDictionary(this.state.pendingChallenge.words, this.getDict());
+				this.clearBotTimer();
 				this.botTimeout = setTimeout(() => {
-					if (!this.state.pendingChallenge) return;
+					if (!this.state.pendingChallenge || this.state.status !== 'PLAYING') return;
 					if (allValid) {
 						this.handleAcceptPlay('bot_ai');
 					} else {
 						this.handleChallengePlay('bot_ai');
 					}
 				}, 1200);
+			} else if (opponentId) {
+				this.challengeTimeout = setTimeout(() => {
+					if (
+						this.state.status === 'PLAYING' &&
+						this.state.pendingChallenge?.challengerId === opponentId
+					) {
+						this.handleAcceptPlay(opponentId);
+					}
+				}, CHALLENGE_TIMEOUT_MS);
 			}
 
 			this.broadcastState();
 		} else {
-			// AUTOMATIC MODE: Word is already validated against Collins CSW24. Lock immediately!
-			for (const p of placements) {
-				const finalLetter = p.tile.isBlank ? (p.tile.assignedLetter?.toUpperCase() || 'A') : p.tile.letter.toUpperCase();
+			// AUTOMATIC MODE: Lock immediately and award score.
+			for (const p of authoritativePlacements) {
+				const finalLetter = p.tile.isBlank ? (p.tile.assignedLetter || 'A') : p.tile.letter;
 				const placedTile: ScrabbleTile = {
 					id: p.tile.id,
 					letter: finalLetter,
@@ -673,45 +861,71 @@ export default class ScrabbleServer implements Party.Server {
 				};
 			}
 
-			// Update Player Rack: remove used tiles and draw replacements
 			player.rack = rackCopy;
+			player.score += result.totalScore;
+			const wordsSummary = result.words.map((w) => ({ word: w.word, score: w.score }));
+
+			this.commitAcceptedMove(
+				player,
+				authoritativePlacements,
+				wordsSummary,
+				result.totalScore,
+				result.isBingo
+			);
+			this.broadcastState();
+		}
+	}
+
+	private commitAcceptedMove(
+		player: Player | undefined,
+		placements: PlacedTileMove[],
+		words: { word: string; score: number }[],
+		totalScore: number,
+		isBingo: boolean,
+		extraNotice?: string
+	) {
+		for (const p of placements) {
+			if (this.state.board[p.row][p.col].tile) {
+				this.state.board[p.row][p.col].isLocked = true;
+			}
+		}
+
+		this.state.lastMoveCoords = placements.map((p) => ({ row: p.row, col: p.col }));
+
+		if (player) {
 			const neededTiles = RACK_CAPACITY - player.rack.length;
 			const newTiles = this.drawTiles(neededTiles);
 			player.rack.push(...newTiles);
-			player.score += result.totalScore;
 			player.consecutivePasses = 0;
-			this.state.consecutivePasses = 0;
-			this.state.remainingBagCount = this.state.tileBag.length;
+		}
+		this.state.consecutivePasses = 0;
+		this.state.remainingBagCount = this.state.tileBag.length;
 
-			// Add to move history
-			const wordsSummary = result.words.map((w) => ({ word: w.word, score: w.score }));
-			const wordsListStr = result.words.map((w) => w.word).join(', ');
-			this.state.moveHistory.unshift({
-				id: `move_${Date.now()}`,
-				playerId: player.id,
-				playerName: player.name,
-				type: 'PLAY',
-				words: wordsSummary,
-				totalScore: result.totalScore,
-				timestamp: Date.now()
-			});
+		const wordsListStr = words.map((w) => w.word).join(', ');
+		this.pushHistory({
+			id: `move_${Date.now()}`,
+			playerId: player?.id || '',
+			playerName: player?.name || '',
+			type: 'PLAY',
+			words,
+			totalScore,
+			timestamp: Date.now()
+		});
 
-			const successMessage = result.isBingo
-				? `🎉 BINGO! ${player.name} played "${wordsListStr}" (+${result.totalScore} pts)`
-				: `${player.name} played "${wordsListStr}" (+${result.totalScore} pts)`;
+		const successMsg = extraNotice
+			? extraNotice
+			: isBingo
+				? `🎉 BINGO! ${player?.name} played "${wordsListStr}" (+${totalScore} pts)`
+				: `${player?.name} played "${wordsListStr}" (+${totalScore} pts)`;
 
-			for (const c of this.party.getConnections()) {
-				this.sendNotification(c, successMessage, 'success');
-			}
+		for (const c of this.party.getConnections()) {
+			this.sendNotification(c, successMsg, extraNotice ? 'info' : 'success');
+		}
 
-			// Check Game End Condition
-			if (this.state.tileBag.length === 0 && player.rack.length === 0) {
-				this.finishGame(player.id);
-			} else {
-				this.switchTurn();
-			}
-
-			this.broadcastState();
+		if (player && this.state.tileBag.length === 0 && player.rack.length === 0) {
+			this.finishGame(player.id);
+		} else {
+			this.switchTurn();
 		}
 	}
 
@@ -726,55 +940,18 @@ export default class ScrabbleServer implements Party.Server {
 			return;
 		}
 
+		this.clearChallengeTimer();
 		const challenge = this.state.pendingChallenge;
 		const player = this.state.players[challenge.playerId];
-
-		// Permanently lock the tiles on board
-		for (const p of challenge.placements) {
-			if (this.state.board[p.row][p.col].tile) {
-				this.state.board[p.row][p.col].isLocked = true;
-			}
-		}
-
-		// Draw replacement tiles for player
-		if (player) {
-			const neededTiles = RACK_CAPACITY - player.rack.length;
-			const newTiles = this.drawTiles(neededTiles);
-			player.rack.push(...newTiles);
-			player.consecutivePasses = 0;
-		}
-		this.state.consecutivePasses = 0;
-		this.state.remainingBagCount = this.state.tileBag.length;
-
-		// Record in move history
-		const wordsListStr = challenge.words.map((w) => w.word).join(', ');
-		this.state.moveHistory.unshift({
-			id: `move_${Date.now()}`,
-			playerId: challenge.playerId,
-			playerName: challenge.playerName,
-			type: 'PLAY',
-			words: challenge.words,
-			totalScore: challenge.totalScore,
-			timestamp: Date.now()
-		});
-
-		const successMsg = challenge.isBingo
-			? `🎉 BINGO! ${challenge.playerName} played "${wordsListStr}" (+${challenge.totalScore} pts)`
-			: `${challenge.playerName} played "${wordsListStr}" (+${challenge.totalScore} pts)`;
-
-		for (const c of this.party.getConnections()) {
-			this.sendNotification(c, successMsg, 'success');
-		}
-
 		this.state.pendingChallenge = null;
 
-		// Check Game End Condition: Tile bag is empty and one player used all tiles
-		if (player && this.state.tileBag.length === 0 && player.rack.length === 0) {
-			this.finishGame(player.id);
-		} else {
-			this.switchTurn();
-		}
-
+		this.commitAcceptedMove(
+			player,
+			challenge.placements,
+			challenge.words,
+			challenge.totalScore,
+			challenge.isBingo
+		);
 		this.broadcastState();
 	}
 
@@ -789,14 +966,15 @@ export default class ScrabbleServer implements Party.Server {
 			return;
 		}
 
+		this.clearChallengeTimer();
 		const challenge = this.state.pendingChallenge;
 		const player = this.state.players[challenge.playerId];
 		const challenger = this.state.players[senderId];
 
-		const { allValid, invalidWords } = checkWordsInDictionary(challenge.words, this.dictionary);
+		const { allValid, invalidWords } = checkWordsInDictionary(challenge.words, this.getDict());
 
 		if (!allValid) {
-			// SUCCESSFUL CHALLENGE: Remove tiles from board & return to player
+			// SUCCESSFUL CHALLENGE: Remove tiles from board & return clean tiles (resetting blanks)
 			for (const p of challenge.placements) {
 				this.state.board[p.row][p.col] = {
 					row: p.row,
@@ -808,14 +986,20 @@ export default class ScrabbleServer implements Party.Server {
 			}
 
 			if (player) {
-				const originalTiles = challenge.placements.map((p) => p.tile);
-				player.rack.push(...originalTiles);
+				const cleanTiles: ScrabbleTile[] = challenge.placements.map((p) => ({
+					id: p.tile.id,
+					letter: p.tile.isBlank ? '_' : p.tile.letter,
+					value: p.tile.isBlank ? 0 : p.tile.value,
+					isBlank: Boolean(p.tile.isBlank)
+				}));
+				player.rack.push(...cleanTiles);
 				player.score = Math.max(0, player.score - challenge.totalScore);
 				player.consecutivePasses = (player.consecutivePasses || 0) + 1;
 			}
 			this.state.consecutivePasses++;
+			this.state.pendingChallenge = null;
 
-			this.state.moveHistory.unshift({
+			this.pushHistory({
 				id: `challenge_success_${Date.now()}`,
 				playerId: challenge.playerId,
 				playerName: challenge.playerName,
@@ -833,8 +1017,6 @@ export default class ScrabbleServer implements Party.Server {
 				);
 			}
 
-			this.state.pendingChallenge = null;
-
 			if (player && this.checkDeadlock()) {
 				return;
 			}
@@ -842,26 +1024,23 @@ export default class ScrabbleServer implements Party.Server {
 			this.switchTurn();
 			this.broadcastState();
 		} else {
-			// FAILED CHALLENGE (Option B: 5-point penalty for challenger)
-			for (const p of challenge.placements) {
-				if (this.state.board[p.row][p.col].tile) {
-					this.state.board[p.row][p.col].isLocked = true;
-				}
-			}
+			// FAILED CHALLENGE: Lock play, draw replacements, then penalize challenger -5 pts
+			this.state.pendingChallenge = null;
+			const wordsListStr = challenge.words.map((w) => w.word).join(', ');
+			const notice = `❌ Challenge Failed! "${wordsListStr}" is valid. ${challenger?.name} penalized -5 pts.`;
 
-			if (player) {
-				const neededTiles = RACK_CAPACITY - player.rack.length;
-				const newTiles = this.drawTiles(neededTiles);
-				player.rack.push(...newTiles);
-				player.consecutivePasses = 0;
-			}
-			this.state.consecutivePasses = 0;
-			this.state.remainingBagCount = this.state.tileBag.length;
+			this.commitAcceptedMove(
+				player,
+				challenge.placements,
+				challenge.words,
+				challenge.totalScore,
+				challenge.isBingo,
+				notice
+			);
 
-			// Challenger loses 5 points
 			if (challenger) {
 				challenger.score = Math.max(0, challenger.score - 5);
-				this.state.moveHistory.unshift({
+				this.pushHistory({
 					id: `penalty_${Date.now()}`,
 					playerId: challenger.id,
 					playerName: challenger.name,
@@ -869,33 +1048,6 @@ export default class ScrabbleServer implements Party.Server {
 					totalScore: -5,
 					timestamp: Date.now()
 				});
-			}
-
-			const wordsListStr = challenge.words.map((w) => w.word).join(', ');
-			this.state.moveHistory.unshift({
-				id: `move_${Date.now()}`,
-				playerId: challenge.playerId,
-				playerName: challenge.playerName,
-				type: 'PLAY',
-				words: challenge.words,
-				totalScore: challenge.totalScore,
-				timestamp: Date.now()
-			});
-
-			for (const c of this.party.getConnections()) {
-				this.sendNotification(
-					c,
-					`❌ Challenge Failed! "${wordsListStr}" is valid. ${challenger?.name} penalized -5 pts.`,
-					'info'
-				);
-			}
-
-			this.state.pendingChallenge = null;
-
-			if (player && this.state.tileBag.length === 0 && player.rack.length === 0) {
-				this.finishGame(player.id);
-			} else {
-				this.switchTurn();
 			}
 
 			this.broadcastState();
@@ -914,12 +1066,13 @@ export default class ScrabbleServer implements Party.Server {
 		}
 
 		const player = this.state.players[senderId];
-		player.invalidAttempts = 0;
+		if (!player) return;
+
 		player.consecutivePasses++;
 		this.state.consecutivePasses++;
 		this.state.draftPlacements = [];
 
-		this.state.moveHistory.unshift({
+		this.pushHistory({
 			id: `pass_${Date.now()}`,
 			playerId: player.id,
 			playerName: player.name,
@@ -953,20 +1106,24 @@ export default class ScrabbleServer implements Party.Server {
 		}
 
 		const player = this.state.players[senderId];
-		player.invalidAttempts = 0;
-		this.state.draftPlacements = [];
+		if (!player) return;
 
-		if (!tileIds || tileIds.length === 0 || tileIds.length > player.rack.length) {
+		if (!Array.isArray(tileIds) || tileIds.length === 0 || tileIds.length > player.rack.length) {
 			if (conn) this.sendError(conn, 'Invalid tile selection.');
 			return;
 		}
 
-		// Separate swapped tiles
+		const uniqueIds = new Set(tileIds);
+		if (uniqueIds.size !== tileIds.length) {
+			if (conn) this.sendError(conn, 'Duplicate tile selection.');
+			return;
+		}
+
 		const remainingRack: ScrabbleTile[] = [];
 		const tilesToReturn: ScrabbleTile[] = [];
 
 		for (const t of player.rack) {
-			if (tileIds.includes(t.id)) {
+			if (uniqueIds.has(t.id)) {
 				tilesToReturn.push(t);
 			} else {
 				remainingRack.push(t);
@@ -978,7 +1135,8 @@ export default class ScrabbleServer implements Party.Server {
 			return;
 		}
 
-		// Draw new tiles first, then put old tiles back in bag & shuffle
+		this.state.draftPlacements = [];
+
 		const newTiles = this.drawTiles(tilesToReturn.length);
 		player.rack = [...remainingRack, ...newTiles];
 
@@ -986,7 +1144,7 @@ export default class ScrabbleServer implements Party.Server {
 		this.shuffleBag();
 		this.state.remainingBagCount = this.state.tileBag.length;
 
-		this.state.moveHistory.unshift({
+		this.pushHistory({
 			id: `swap_${Date.now()}`,
 			playerId: player.id,
 			playerName: player.name,
@@ -1007,26 +1165,17 @@ export default class ScrabbleServer implements Party.Server {
 		this.broadcastState();
 	}
 
-	handleRestartGame(senderId: string, conn: Party.Connection) {
-		const isHost = this.state.players[senderId]?.isHost || this.state.playerOrder[0] === senderId;
-		if (!isHost) {
-			this.sendError(conn, 'Only host can restart the game.');
-			return;
-		}
-		this.handleStartGame(senderId, conn);
-	}
-
 	triggerBotTurnIfActive() {
 		if (this.state.status !== 'PLAYING' || this.state.turnPlayerId !== 'bot_ai') return;
 
-		if (this.botTimeout) clearTimeout(this.botTimeout);
+		this.clearBotTimer();
 		this.botTimeout = setTimeout(() => {
 			if (this.state.status !== 'PLAYING' || this.state.turnPlayerId !== 'bot_ai') return;
 
 			const botPlayer = this.state.players['bot_ai'];
 			if (!botPlayer) return;
 
-			const move = findBestBotMove(this.state.board, botPlayer.rack, this.dictionary);
+			const move = findBestBotMove(this.state.board, botPlayer.rack, this.getDict(), getWordsByLength());
 			if (move.action === 'PLAY' && move.placements && move.placements.length > 0) {
 				this.handlePlayMove(move.placements, 'bot_ai');
 			} else if (move.action === 'SWAP' && move.tileIds && this.state.tileBag.length >= 7) {
@@ -1046,10 +1195,6 @@ export default class ScrabbleServer implements Party.Server {
 		this.state.turnStartTime = Date.now();
 		this.state.lastMoveTime = Date.now();
 		this.state.draftPlacements = [];
-
-		for (const p of Object.values(this.state.players)) {
-			p.invalidAttempts = 0;
-		}
 
 		this.resetTurnTimer();
 		this.triggerBotTurnIfActive();
@@ -1076,10 +1221,11 @@ export default class ScrabbleServer implements Party.Server {
 	finishGame(finisherId: string | null) {
 		this.state.status = 'FINISHED';
 		this.state.draftPlacements = [];
+		this.state.pendingChallenge = null;
 		this.clearTurnTimer();
-		if (this.botTimeout) clearTimeout(this.botTimeout);
+		this.clearBotTimer();
+		this.clearChallengeTimer();
 
-		// Scrabble end-game scoring adjustment
 		if (finisherId) {
 			let unplayedTotal = 0;
 			for (const pid of this.state.playerOrder) {
@@ -1091,14 +1237,12 @@ export default class ScrabbleServer implements Party.Server {
 			}
 			this.state.players[finisherId].score += unplayedTotal;
 		} else {
-			// Stalemate deduction: each player subtracts remaining unplayed tiles
 			for (const pid of this.state.playerOrder) {
 				const remainingSum = this.state.players[pid].rack.reduce((sum, t) => sum + t.value, 0);
 				this.state.players[pid].score = Math.max(0, this.state.players[pid].score - remainingSum);
 			}
 		}
 
-		// Determine winner (handling ties)
 		let highestScore = -Infinity;
 		let winner: string | null = null;
 		let isTie = false;
@@ -1122,31 +1266,36 @@ export default class ScrabbleServer implements Party.Server {
 			const playerId = (conn.state?.playerId as string) || this.connPlayerMap.get(conn.id) || '';
 			this.syncSender(conn, playerId);
 		}
+
+		this.onStateChange?.();
 	}
 
 	syncSender(conn: Party.Connection, forPlayerId: string) {
 		const targetPlayerId = forPlayerId || (conn.state?.playerId as string) || this.connPlayerMap.get(conn.id) || '';
 
-		// Clone state to sanitize opponent's secret rack tiles
 		const sanitizedState: GameState = {
 			...this.state,
-			tileBag: [], // Hide remaining bag letters from client inspection
+			tileBag: [],
 			players: {}
 		};
 
 		for (const [pid, player] of Object.entries(this.state.players)) {
 			sanitizedState.players[pid] = {
 				...player,
-				rack: pid === targetPlayerId
-					? player.rack
-					: player.rack.map((t) => ({ id: t.id, letter: '?', value: 0 }))
+				rack:
+					pid === targetPlayerId
+						? player.rack
+						: player.rack.map((_, idx) => ({ id: `hidden-${idx}`, letter: '?', value: 0 }))
 			};
 		}
 
+		const token = targetPlayerId ? this.playerTokens[targetPlayerId] : undefined;
 		const msg: ServerMessage = {
 			type: 'SYNC_STATE',
 			state: sanitizedState,
-			yourPlayerId: targetPlayerId
+			yourPlayerId: targetPlayerId,
+			...(token ? { yourReconnectToken: token } : {}),
+			serverNow: Date.now()
 		};
 
 		conn.send(JSON.stringify(msg));
@@ -1157,7 +1306,11 @@ export default class ScrabbleServer implements Party.Server {
 		conn.send(JSON.stringify(msg));
 	}
 
-	sendNotification(conn: Party.Connection, message: string, toastType: 'info' | 'success' | 'warning' | 'error' = 'info') {
+	sendNotification(
+		conn: Party.Connection,
+		message: string,
+		toastType: 'info' | 'success' | 'warning' | 'error' = 'info'
+	) {
 		const msg: ServerMessage = { type: 'NOTIFICATION', message, toastType };
 		conn.send(JSON.stringify(msg));
 	}

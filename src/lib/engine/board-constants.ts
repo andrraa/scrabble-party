@@ -181,7 +181,7 @@ export function createFreshTileBag(): ScrabbleTile[] {
 		const isBlank = letter === '_';
 		for (let i = 0; i < count; i++) {
 			bag.push({
-				id: `tile-${idCounter++}-${letter}`,
+				id: `tile-${idCounter++}`,
 				letter: isBlank ? '_' : letter,
 				value,
 				isBlank

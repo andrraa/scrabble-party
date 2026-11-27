@@ -25,13 +25,24 @@ export function validateAndScoreMove(
 		return { valid: false, error: 'No tiles placed on the board.', words: [], totalScore: 0, isBingo: false };
 	}
 
-	// Check if any placement coordinates are out of bounds or placed on an existing locked tile
+	// Check if any placement coordinates are out of bounds, non-integer, or placed on an existing tile
 	for (const p of placements) {
-		if (p.row < 0 || p.row >= BOARD_SIZE || p.col < 0 || p.col >= BOARD_SIZE) {
+		if (
+			!p ||
+			!Number.isInteger(p.row) ||
+			!Number.isInteger(p.col) ||
+			p.row < 0 ||
+			p.row >= BOARD_SIZE ||
+			p.col < 0 ||
+			p.col >= BOARD_SIZE
+		) {
 			return { valid: false, error: 'Tiles must be placed within the 15x15 board.', words: [], totalScore: 0, isBingo: false };
 		}
-		if (currentBoard[p.row][p.col].tile !== null && currentBoard[p.row][p.col].isLocked) {
+		if (currentBoard[p.row][p.col].tile !== null) {
 			return { valid: false, error: 'Cannot place tile on an already occupied square.', words: [], totalScore: 0, isBingo: false };
+		}
+		if (!p.tile || typeof p.tile.letter !== 'string') {
+			return { valid: false, error: 'Invalid tile payload.', words: [], totalScore: 0, isBingo: false };
 		}
 		// Validate blank tile assignment
 		if (p.tile.isBlank && (!p.tile.assignedLetter || !/^[A-Z]$/i.test(p.tile.assignedLetter))) {
@@ -169,160 +180,25 @@ export function validateAndScoreMove(
 	if (isHorizontal) {
 		const row = placements[0].row;
 		const cols = placements.map((p) => p.col).sort((a, b) => a - b);
-		let startCol = cols[0];
-		let endCol = cols[cols.length - 1];
-
-		// Expand backwards
-		while (startCol > 0 && tempBoard[row][startCol - 1].tile !== null) {
-			startCol--;
-		}
-		// Expand forwards
-		while (endCol < BOARD_SIZE - 1 && tempBoard[row][endCol + 1].tile !== null) {
-			endCol++;
-		}
-
-		// Only form main word if length > 1
-		if (endCol > startCol) {
-			const wordTiles = [];
-			let wordStr = '';
-			for (let c = startCol; c <= endCol; c++) {
-				const cell = tempBoard[row][c];
-				const isNew = newPlacementMap.has(`${row},${c}`);
-				const letter = cell.tile?.letter || '';
-				const value = cell.tile?.value ?? 0;
-				wordStr += letter;
-				wordTiles.push({
-					letter,
-					value,
-					multiplier: cell.multiplier,
-					isNew
-				});
-			}
-			formedWords.push({
-				word: wordStr,
-				score: calculateWordScore(wordTiles),
-				startRow: row,
-				startCol,
-				isVertical: false,
-				tiles: wordTiles
-			});
-		}
+		const mainWord = extractLineWord(tempBoard, newPlacementMap, row, cols[0], cols[cols.length - 1], true);
+		if (mainWord) formedWords.push(mainWord);
 
 		// B) Perpendicular cross-words for each newly placed tile
 		for (const p of placements) {
-			let startRow = p.row;
-			let endRow = p.row;
-
-			while (startRow > 0 && tempBoard[startRow - 1][p.col].tile !== null) {
-				startRow--;
-			}
-			while (endRow < BOARD_SIZE - 1 && tempBoard[endRow + 1][p.col].tile !== null) {
-				endRow++;
-			}
-
-			if (endRow > startRow) {
-				const crossTiles = [];
-				let crossStr = '';
-				for (let r = startRow; r <= endRow; r++) {
-					const cell = tempBoard[r][p.col];
-					const isNew = r === p.row;
-					const letter = cell.tile?.letter || '';
-					const value = cell.tile?.value ?? 0;
-					crossStr += letter;
-					crossTiles.push({
-						letter,
-						value,
-						multiplier: cell.multiplier,
-						isNew
-					});
-				}
-				formedWords.push({
-					word: crossStr,
-					score: calculateWordScore(crossTiles),
-					startRow,
-					startCol: p.col,
-					isVertical: true,
-					tiles: crossTiles
-				});
-			}
+			const crossWord = extractLineWord(tempBoard, newPlacementMap, p.col, p.row, p.row, false);
+			if (crossWord) formedWords.push(crossWord);
 		}
 	} else {
 		// Main axis is Vertical
 		const col = placements[0].col;
 		const rows = placements.map((p) => p.row).sort((a, b) => a - b);
-		let startRow = rows[0];
-		let endRow = rows[rows.length - 1];
-
-		while (startRow > 0 && tempBoard[startRow - 1][col].tile !== null) {
-			startRow--;
-		}
-		while (endRow < BOARD_SIZE - 1 && tempBoard[endRow + 1][col].tile !== null) {
-			endRow++;
-		}
-
-		if (endRow > startRow) {
-			const wordTiles = [];
-			let wordStr = '';
-			for (let r = startRow; r <= endRow; r++) {
-				const cell = tempBoard[r][col];
-				const isNew = newPlacementMap.has(`${r},${col}`);
-				const letter = cell.tile?.letter || '';
-				const value = cell.tile?.value ?? 0;
-				wordStr += letter;
-				wordTiles.push({
-					letter,
-					value,
-					multiplier: cell.multiplier,
-					isNew
-				});
-			}
-			formedWords.push({
-				word: wordStr,
-				score: calculateWordScore(wordTiles),
-				startRow,
-				startCol: col,
-				isVertical: true,
-				tiles: wordTiles
-			});
-		}
+		const mainWord = extractLineWord(tempBoard, newPlacementMap, col, rows[0], rows[rows.length - 1], false);
+		if (mainWord) formedWords.push(mainWord);
 
 		// Perpendicular horizontal cross-words
 		for (const p of placements) {
-			let startCol = p.col;
-			let endCol = p.col;
-
-			while (startCol > 0 && tempBoard[p.row][startCol - 1].tile !== null) {
-				startCol--;
-			}
-			while (endCol < BOARD_SIZE - 1 && tempBoard[p.row][endCol + 1].tile !== null) {
-				endCol++;
-			}
-
-			if (endCol > startCol) {
-				const crossTiles = [];
-				let crossStr = '';
-				for (let c = startCol; c <= endCol; c++) {
-					const cell = tempBoard[p.row][c];
-					const isNew = c === p.col;
-					const letter = cell.tile?.letter || '';
-					const value = cell.tile?.value ?? 0;
-					crossStr += letter;
-					crossTiles.push({
-						letter,
-						value,
-						multiplier: cell.multiplier,
-						isNew
-					});
-				}
-				formedWords.push({
-					word: crossStr,
-					score: calculateWordScore(crossTiles),
-					startRow: p.row,
-					startCol,
-					isVertical: false,
-					tiles: crossTiles
-				});
-			}
+			const crossWord = extractLineWord(tempBoard, newPlacementMap, p.row, p.col, p.col, true);
+			if (crossWord) formedWords.push(crossWord);
 		}
 	}
 
@@ -402,4 +278,52 @@ export function calculateWordScore(
 	}
 
 	return letterSum * wordMultiplier;
+}
+
+function extractLineWord(
+	tempBoard: BoardCell[][],
+	newPlacementMap: Map<string, PlacedTileMove>,
+	fixedCoord: number,
+	minIndex: number,
+	maxIndex: number,
+	isHorizontal: boolean
+): FormedWord | null {
+	let start = minIndex;
+	let end = maxIndex;
+	const getCell = (idx: number) => (isHorizontal ? tempBoard[fixedCoord][idx] : tempBoard[idx][fixedCoord]);
+
+	while (start > 0 && getCell(start - 1).tile !== null) {
+		start--;
+	}
+	while (end < BOARD_SIZE - 1 && getCell(end + 1).tile !== null) {
+		end++;
+	}
+	if (end <= start) return null;
+
+	const wordTiles = [];
+	let wordStr = '';
+	for (let idx = start; idx <= end; idx++) {
+		const cell = getCell(idx);
+		const r = isHorizontal ? fixedCoord : idx;
+		const c = isHorizontal ? idx : fixedCoord;
+		const isNew = newPlacementMap.has(`${r},${c}`);
+		const letter = cell.tile?.letter || '';
+		const value = cell.tile?.value ?? 0;
+		wordStr += letter;
+		wordTiles.push({
+			letter,
+			value,
+			multiplier: cell.multiplier,
+			isNew
+		});
+	}
+
+	return {
+		word: wordStr,
+		score: calculateWordScore(wordTiles),
+		startRow: isHorizontal ? fixedCoord : start,
+		startCol: isHorizontal ? start : fixedCoord,
+		isVertical: !isHorizontal,
+		tiles: wordTiles
+	};
 }

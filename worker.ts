@@ -2,6 +2,13 @@ import ScrabbleServer from './party/index';
 import type * as Party from 'partykit/server';
 import type { GameState } from './src/lib/types';
 
+interface StoredRoomPayload {
+	state: GameState;
+	playerTokens?: Record<string, string>;
+}
+
+const VALID_ROOM_PATTERN = /^[A-Z0-9_-]{2,32}$/i;
+
 export class ScrabbleDurableObject implements DurableObject {
 	state: DurableObjectState;
 	server: ScrabbleServer;
@@ -34,7 +41,9 @@ export class ScrabbleDurableObject implements DurableObject {
 					if (!without || !without.includes(data.id)) {
 						try {
 							ws.send(msg);
-						} catch (e) {}
+						} catch {
+							// Ignore closed socket send errors
+						}
 					}
 				}
 				this.persistState();
@@ -43,28 +52,49 @@ export class ScrabbleDurableObject implements DurableObject {
 		};
 
 		this.server = new ScrabbleServer(mockParty);
+		this.server.onStateChange = () => this.persistState();
 	}
 
 	async ensureStateLoaded() {
 		if (this.isStateLoaded) return;
-		try {
-			const saved = await this.state.storage.get<GameState>('scrabble_state');
-			if (saved && saved.code) {
-				this.server.state = saved;
+		await this.state.blockConcurrencyWhile(async () => {
+			if (this.isStateLoaded) return;
+			try {
+				const saved = await this.state.storage.get<StoredRoomPayload | GameState>('scrabble_state');
+				if (saved) {
+					if ('state' in saved && saved.state?.code) {
+						this.server.state = saved.state;
+						this.server.playerTokens = saved.playerTokens || {};
+					} else if ('code' in saved && saved.code) {
+						this.server.state = saved;
+					}
+					// No WebSockets exist on cold DO boot; mark human seats disconnected until they rejoin.
+					for (const player of Object.values(this.server.state.players)) {
+						if (!player.isBot) {
+							player.isConnected = false;
+						}
+					}
+				}
+			} catch (e) {
+				console.error('Error loading durable object state:', e);
 			}
-		} catch (e) {
-			console.error('Error loading durable object state:', e);
-		}
-		this.isStateLoaded = true;
+			this.isStateLoaded = true;
+		});
 	}
 
 	persistState() {
 		try {
 			if (this.server?.state) {
-				this.state.storage.put('scrabble_state', this.server.state);
+				const payload: StoredRoomPayload = {
+					state: this.server.state,
+					playerTokens: this.server.playerTokens
+				};
+				this.state.storage.put('scrabble_state', payload).catch((e) => {
+					console.error('Error saving durable object state:', e);
+				});
 			}
 		} catch (e) {
-			console.error('Error saving durable object state:', e);
+			console.error('Error scheduling durable object state save:', e);
 		}
 	}
 
@@ -84,12 +114,16 @@ export class ScrabbleDurableObject implements DurableObject {
 			send: (msg: string) => {
 				try {
 					ws.send(msg);
-				} catch (e) {}
+				} catch {
+					// Ignore closed socket send errors
+				}
 			},
 			close: () => {
 				try {
 					ws.close();
-				} catch (e) {}
+				} catch {
+					// Ignore close errors
+				}
 			},
 			deserializeAttachment: () => null,
 			serializeAttachment: () => {}
@@ -121,24 +155,23 @@ export class ScrabbleDurableObject implements DurableObject {
 		this.connections.set(serverWs, connData);
 		const conn = this.wrapConnection(serverWs, connData);
 
-		this.server.onConnect?.(conn, { request } as any);
+		let isClosed = false;
+		const cleanupConnection = () => {
+			if (isClosed) return;
+			isClosed = true;
+			this.connections.delete(serverWs);
+			this.server.onClose?.(conn);
+			this.persistState();
+		};
 
 		serverWs.addEventListener('message', async (event) => {
 			await this.ensureStateLoaded();
 			const msgStr = typeof event.data === 'string' ? event.data : new TextDecoder().decode(event.data as any);
 			this.server.onMessage(msgStr, conn);
-			this.persistState();
 		});
 
-		serverWs.addEventListener('close', () => {
-			this.connections.delete(serverWs);
-			this.server.onClose?.(conn);
-			this.persistState();
-		});
-
-		serverWs.addEventListener('error', () => {
-			this.connections.delete(serverWs);
-		});
+		serverWs.addEventListener('close', cleanupConnection);
+		serverWs.addEventListener('error', cleanupConnection);
 
 		return new Response(null, {
 			status: 101,
@@ -168,8 +201,13 @@ export default {
 		}
 
 		const segments = url.pathname.split('/').filter(Boolean);
-		const roomId = (segments[segments.length - 1] || 'DEFAULT').toUpperCase();
+		const lastSegment = segments[segments.length - 1] || '';
 
+		if (!VALID_ROOM_PATTERN.test(lastSegment)) {
+			return new Response('Not Found', { status: 404 });
+		}
+
+		const roomId = lastSegment.toUpperCase();
 		const id = env.SCRABBLE_ROOMS.idFromName(roomId);
 		const roomObj = env.SCRABBLE_ROOMS.get(id);
 

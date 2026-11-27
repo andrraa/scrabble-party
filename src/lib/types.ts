@@ -48,7 +48,6 @@ export interface Player {
 	isConnected: boolean;
 	isBot?: boolean;
 	consecutivePasses: number;
-	invalidAttempts: number;
 }
 
 export interface MoveHistoryItem {
@@ -70,6 +69,7 @@ export interface PendingChallenge {
 	words: { word: string; score: number }[];
 	totalScore: number;
 	isBingo: boolean;
+	expiresAt?: number;
 }
 
 export interface GameState {
@@ -89,16 +89,18 @@ export interface GameState {
 	allowDeadlock: boolean; // true = both players passing 3 consecutive turns ends game
 	challengeMode: boolean; // true = manual challenge, false = auto validate
 	draftPlacements?: PlacedTileMove[]; // Live realtime preview of opponent drafting tiles
+	lastMoveCoords?: { row: number; col: number }[]; // Highlighted tiles from most recent accepted play
 	turnStartTime: number;
 	pendingChallenge?: PendingChallenge | null;
 }
 
 // WebSocket Message Types
 export type ClientMessage =
-	| { type: 'JOIN'; name: string; playerId?: string }
+	| { type: 'JOIN'; name: string; playerId?: string; reconnectToken?: string }
 	| { type: 'CHANGE_NAME'; name: string; playerId?: string }
 	| { type: 'START_GAME'; playerId?: string }
 	| { type: 'ADD_BOT'; playerId?: string }
+	| { type: 'REMOVE_BOT'; playerId?: string }
 	| { type: 'PLAY_MOVE'; placements: PlacedTileMove[]; playerId?: string }
 	| { type: 'DRAFT_MOVE'; placements: PlacedTileMove[]; playerId?: string }
 	| { type: 'CHALLENGE_PLAY'; playerId?: string }
@@ -114,7 +116,14 @@ export type ClientMessage =
 	| { type: 'TIMER_EXPIRED'; playerId?: string };
 
 export type ServerMessage =
-	| { type: 'SYNC_STATE'; state: GameState; yourPlayerId: string }
+	| {
+			type: 'SYNC_STATE';
+			state: GameState;
+			yourPlayerId: string;
+			yourReconnectToken?: string;
+			serverNow?: number;
+	  }
+	| { type: 'DRAFT_UPDATE'; placements: PlacedTileMove[] }
 	| { type: 'ERROR'; message: string }
 	| { type: 'NOTIFICATION'; message: string; toastType?: 'info' | 'success' | 'warning' | 'error' }
 	| { type: 'EMOTE_EVENT'; playerId: string; playerName: string; emote: string };
