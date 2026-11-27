@@ -23,7 +23,7 @@
 		isTurn?: boolean;
 		hasPending?: boolean;
 		canSwap?: boolean;
-		liveWordPreview?: { words: string[]; score: number; isValid: boolean; error?: string } | null;
+		liveWordPreview?: { words: string[]; score: number; isValid: boolean; error?: string; isBingo?: boolean } | null;
 		onSelectTile: (tile: ScrabbleTile | null) => void;
 		onShuffle: () => void;
 		onRecall: () => void;
@@ -42,7 +42,9 @@
 			e.dataTransfer.setData('text/rack-index', index.toString());
 			e.dataTransfer.effectAllowed = 'move';
 		}
-		onSelectTile(tile);
+		if (selectedTileId !== tile.id) {
+			onSelectTile(tile);
+		}
 	}
 
 	function handleRackSlotDrop(e: DragEvent, targetIdx: number) {
@@ -87,84 +89,94 @@
 		}
 	}
 
-	function handleTileClick(tile: ScrabbleTile, index: number) {
-		// If clicking the same tile again -> toggle unselect!
+	function handleTileClick(tile: ScrabbleTile) {
 		if (selectedTileId === tile.id) {
 			onSelectTile(null);
-			return;
+		} else {
+			onSelectTile(tile);
 		}
+	}
 
-		// If another tile in rack is already selected and we click a second tile in rack, swap their positions!
-		if (selectedTileId && selectedTileId !== tile.id && onReorderRack) {
-			const fromIdx = rack.findIndex((t) => t.id === selectedTileId);
-			if (fromIdx !== -1) {
-				const newRack = [...rack];
-				const temp = newRack[fromIdx];
-				newRack[fromIdx] = newRack[index];
-				newRack[index] = temp;
-				onReorderRack(newRack);
-				onSelectTile(null);
-				return;
-			}
+	function handleTileKeyDown(e: KeyboardEvent, tile: ScrabbleTile) {
+		if (e.key === 'Enter' || e.key === ' ') {
+			e.preventDefault();
+			handleTileClick(tile);
 		}
-		onSelectTile(tile);
 	}
 </script>
 
 <div class="flex flex-col items-center gap-1 sm:gap-1.5 w-full max-w-full sm:max-w-[500px] mx-auto">
-	<!-- Fixed 7-Slot Tile Rack Stand with Drag-to-Reorder / Click-to-Swap -->
-	<div class="grid grid-cols-7 gap-1 sm:gap-1.5 md:gap-2 px-2 sm:px-3 py-1.5 sm:py-2 bg-[#4a3525] rounded-xl shadow-inner border border-[#3b2a1d] w-full items-center justify-items-center min-h-[48px] sm:min-h-[56px] md:min-h-[64px]">
-		{#each Array(7) as _, index}
+	<!-- Fixed 7-Slot Tile Rack Stand (Tap to select, Drag to place/reorder) -->
+	<div
+		data-rack
+		class="grid grid-cols-7 gap-1 sm:gap-1.5 md:gap-2 px-2 sm:px-3 py-1.5 sm:py-2 bg-[#4a3525] rounded-xl shadow-inner border border-[#3b2a1d] w-full items-center justify-items-center min-h-[48px] sm:min-h-[56px] md:min-h-[64px]"
+	>
+		{#each Array(7) as _, index (index)}
 			{@const tile = rack[index]}
 			<!-- svelte-ignore a11y_no_static_element_interactions -->
 			<div
-				class="w-full flex items-center justify-center aspect-[4/5] rounded-md transition-all duration-75"
+				class="w-full flex items-center justify-center aspect-[4/5] rounded-md transition-colors duration-75"
 				ondragover={handleRackSlotDragOver}
 				ondrop={(e) => handleRackSlotDrop(e, index)}
 			>
 				{#if tile}
 					<div
+						role="button"
+						tabindex="0"
+						aria-label={tile.isBlank ? 'Blank wildcard tile' : `Tile ${tile.letter}, ${tile.value} points`}
+						aria-pressed={selectedTileId === tile.id}
 						draggable="true"
 						ondragstart={(e) => handleDragStart(e, tile, index)}
 						ondragend={() => { draggedRackIdx = null; }}
-						class="w-full h-full flex items-center justify-center cursor-grab active:cursor-grabbing"
+						onkeydown={(e) => handleTileKeyDown(e, tile)}
+						class="w-full h-full flex items-center justify-center cursor-grab active:cursor-grabbing rounded-md focus-visible:outline-2 focus-visible:outline-amber-400"
 					>
 						<Tile
 							{tile}
 							size="normal"
 							isSelected={selectedTileId === tile.id}
-							onclick={() => handleTileClick(tile, index)}
+							onclick={() => handleTileClick(tile)}
 						/>
 					</div>
 				{:else}
-					<!-- Empty slot placeholder -->
-					<!-- svelte-ignore a11y_click_events_have_key_events -->
-					<!-- svelte-ignore a11y_no_static_element_interactions -->
-					<div
+					<button
+						type="button"
+						tabindex={selectedTileId ? 0 : -1}
+						aria-label={selectedTileId ? `Move selected tile to slot ${index + 1}` : `Empty slot ${index + 1}`}
 						class="w-full max-w-[42px] sm:max-w-[48px] md:max-w-[54px] aspect-[4/5] rounded-md border border-[#3b2a1d]/60 bg-[#3a281a]/50 cursor-pointer"
 						onclick={() => handleEmptySlotClick(index)}
-					></div>
+					></button>
 				{/if}
 			</div>
 		{/each}
 	</div>
 
-	<!-- Fixed-Height Live Preview Sub-row (Constant height: never causes desktop board layout shifts) -->
+	<!-- Fixed-Height Live Preview Sub-row -->
 	<div class="h-5 w-full flex items-center justify-between px-1.5 text-xs font-semibold overflow-hidden">
 		{#if hasPending && liveWordPreview}
-			<div class="flex items-center gap-1.5 min-w-0 animate-in fade-in duration-100">
-				<span class="text-amber-700 text-[10px] sm:text-xs">Preview:</span>
-				<span class="font-mono text-amber-950 font-bold text-xs truncate">
-					{liveWordPreview.words.join(', ')}
-				</span>
-			</div>
-			<div class="flex items-center gap-1 shrink-0 text-amber-900 font-bold text-xs animate-in fade-in duration-100">
-				<span>+{liveWordPreview.score} pts</span>
-			</div>
+			{#if liveWordPreview.isValid}
+				<div class="flex items-center gap-1.5 min-w-0 animate-in fade-in duration-100">
+					<span class="text-amber-800 text-[10px] sm:text-xs shrink-0">Preview:</span>
+					<span class="font-mono text-amber-950 font-bold text-xs truncate">
+						{liveWordPreview.words.join(', ')}
+					</span>
+					{#if liveWordPreview.isBingo}
+						<span class="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[9px] font-extrabold shrink-0">BINGO</span>
+					{/if}
+				</div>
+				<div class="flex items-center gap-1 shrink-0 text-emerald-700 font-bold text-xs animate-in fade-in duration-100">
+					<span>+{liveWordPreview.score} pts</span>
+				</div>
+			{:else}
+				<div class="flex items-center gap-1.5 min-w-0 text-rose-600 text-[11px] font-medium truncate">
+					<span>⚠️</span>
+					<span class="truncate">{liveWordPreview.error || 'Invalid placement'}</span>
+				</div>
+			{/if}
 		{:else}
-			<div class="text-[10px] sm:text-[11px] text-slate-400 font-normal italic truncate">
+			<div class="text-[10px] sm:text-[11px] text-slate-500 font-normal italic truncate">
 				{#if isTurn}
-					Select tiles to place on board
+					Tap or drag tiles onto the board
 				{:else}
 					Waiting for opponent's turn...
 				{/if}
@@ -215,7 +227,7 @@
 				size="sm"
 				onclick={onPass}
 				disabled={!isTurn || hasPending}
-				class="text-[11px] sm:text-xs h-8 sm:h-9 px-2.5 sm:px-3 rounded-lg text-slate-600 hover:text-slate-900 font-medium"
+				class="text-[11px] sm:text-xs h-8 sm:h-9 px-2.5 sm:px-3 rounded-lg text-slate-700 hover:text-slate-900 font-medium"
 			>
 				Pass
 			</Button>
@@ -224,7 +236,7 @@
 				variant="default"
 				size="default"
 				onclick={onPlay}
-				disabled={!isTurn || !hasPending}
+				disabled={!isTurn || !hasPending || !liveWordPreview?.isValid}
 				class="h-8 sm:h-9 px-3.5 sm:px-5 font-semibold text-xs sm:text-sm bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs rounded-lg"
 			>
 				Play Word

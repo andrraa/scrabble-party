@@ -11,8 +11,14 @@ function getAudioContext(): AudioContext | null {
 			audioCtx = new AudioContextClass();
 		}
 	}
-	if (audioCtx && audioCtx.state === 'suspended') {
-		audioCtx.resume();
+	if (!audioCtx) return null;
+	if (audioCtx.state === 'suspended') {
+		audioCtx.resume().catch(() => {});
+	}
+	// Skip scheduling oscillators before the first user gesture unlocks audio
+	// so opponent socket events don't queue up into a burst on first click.
+	if (audioCtx.state !== 'running') {
+		return null;
 	}
 	return audioCtx;
 }

@@ -49,8 +49,10 @@ export function createGameSocket(
 	return socket;
 }
 
-export function sendSocketMessage(socket: PartySocket, msg: ClientMessage) {
+export function sendSocketMessage(socket: PartySocket, msg: ClientMessage): boolean {
 	if (socket && socket.readyState === WebSocket.OPEN) {
 		socket.send(JSON.stringify(msg));
+		return true;
 	}
+	return false;
 }

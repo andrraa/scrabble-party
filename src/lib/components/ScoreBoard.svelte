@@ -11,12 +11,12 @@
 		currentUserId,
 		status,
 		winnerId = null,
-		timerDuration = 0,
-		turnStartTime = 0,
+		secondsRemaining = null,
+		isChallengePaused = false,
+		isSpectator = false,
 		activeEmotes = {},
 		onCopyCode,
 		onSendEmote,
-		onTimerExpired,
 		onOpenResults,
 		class: className = ''
 	}: {
@@ -28,12 +28,12 @@
 		currentUserId: string;
 		status: 'LOBBY' | 'PLAYING' | 'FINISHED';
 		winnerId?: string | null;
-		timerDuration?: number;
-		turnStartTime?: number;
+		secondsRemaining?: number | null;
+		isChallengePaused?: boolean;
+		isSpectator?: boolean;
 		activeEmotes?: Record<string, string>;
 		onCopyCode: () => void;
 		onSendEmote?: (emote: string) => void;
-		onTimerExpired?: () => void;
 		onOpenResults?: () => void;
 		class?: string;
 	} = $props();
@@ -42,63 +42,36 @@
 	const p2 = $derived(playerOrder[1] ? players[playerOrder[1]] : null);
 
 	let showEmotePicker = $state(false);
-	let secondsRemaining = $state<number | null>(null);
-
-	// Precise, reactive turn timer countdown
-	$effect(() => {
-		if (status !== 'PLAYING' || !timerDuration || timerDuration <= 0) {
-			secondsRemaining = null;
-			return;
-		}
-
-		// Track reactive dependencies
-		const start = turnStartTime || Date.now();
-		const duration = timerDuration;
-		const activeTurnId = turnPlayerId;
-
-		let hasFired = false;
-
-		const updateCountdown = () => {
-			const elapsed = Math.floor((Date.now() - start) / 1000);
-			const left = Math.max(0, duration - elapsed);
-			secondsRemaining = left;
-
-			if (left === 0 && !hasFired && onTimerExpired) {
-				hasFired = true;
-				onTimerExpired();
-			}
-		};
-
-		updateCountdown();
-		const interval = setInterval(updateCountdown, 250);
-		return () => clearInterval(interval);
-	});
 </script>
 
 <div class="flex flex-col gap-2 w-full bg-white border border-slate-200/90 rounded-xl md:rounded-2xl p-2.5 sm:p-3 shadow-2xs {className}">
-	<!-- Top Bar Header: Structured 2-row layout for 100% responsiveness -->
+	<!-- Top Bar Header -->
 	<div class="flex flex-col gap-1.5 pb-1.5 border-b border-slate-100 text-xs">
 		<!-- Sub-row 1: Room Code + Emote + Game Status / Results Button -->
 		<div class="flex items-center justify-between gap-2">
 			<div class="flex items-center gap-1.5 min-w-0">
-				<span class="text-[10px] sm:text-xs font-semibold uppercase tracking-wider text-slate-400">ROOM</span>
+				<span class="text-[10px] sm:text-xs font-semibold uppercase tracking-wider text-slate-500">ROOM</span>
 				<button
+					type="button"
 					onclick={onCopyCode}
-					class="px-2 py-0.5 rounded-md bg-slate-100 hover:bg-slate-200 text-xs font-mono font-bold tracking-wider text-slate-800 transition-colors cursor-pointer flex items-center gap-1"
-					title="Copy Room Code"
+					class="px-2 py-0.5 rounded-md bg-slate-100 hover:bg-slate-200 text-xs font-mono font-bold tracking-wider text-slate-800 transition-colors cursor-pointer flex items-center gap-1 select-text"
+					title="Copy Invite Link"
+					aria-label="Copy invite link for room {gameCode}"
 				>
 					<span>{gameCode}</span>
-					<span class="text-[10px] text-slate-400 font-sans font-normal hidden sm:inline">copy</span>
+					<span class="text-[10px] text-slate-500 font-sans font-normal hidden sm:inline">copy</span>
 				</button>
 			</div>
 
 			<!-- Right side: Emote Popover + Status Badge / Results Button -->
 			<div class="flex items-center gap-1.5 shrink-0">
-				{#if onSendEmote && status === 'PLAYING'}
+				{#if onSendEmote && status === 'PLAYING' && !isSpectator}
 					<div class="relative">
 						<button
 							type="button"
 							onclick={() => (showEmotePicker = !showEmotePicker)}
+							aria-expanded={showEmotePicker}
+							aria-label="Send quick reaction"
 							class="px-2 py-0.5 rounded-md bg-slate-100 hover:bg-slate-200 text-xs font-semibold text-slate-700 transition-colors flex items-center gap-0.5 cursor-pointer shadow-2xs"
 							title="Send Quick Reaction"
 						>
@@ -114,16 +87,16 @@
 								onclick={() => (showEmotePicker = false)}
 							></div>
 							<div
-								class="absolute top-full -right-12 sm:right-0 mt-1.5 z-50 p-2 bg-white/95 backdrop-blur-md rounded-xl border border-slate-200 shadow-2xl flex flex-wrap sm:flex-nowrap gap-1 w-[220px] sm:w-auto animate-in fade-in zoom-in-95 duration-100"
+								class="absolute top-full right-0 mt-1.5 z-50 p-2 bg-white/95 backdrop-blur-md rounded-xl border border-slate-200 shadow-2xl flex flex-wrap gap-1 w-[210px] max-w-[calc(100vw-2rem)] animate-in fade-in zoom-in-95 duration-100"
 							>
-								{#each ['👏 Nice!', '🤔 Thinking', '🔥 Wow', '👍 GG', '🎯 Boom!'] as emote}
+								{#each ['👏 Nice!', '🤔 Thinking', '🔥 Wow', '👍 GG', '🎯 Boom!'] as emote (emote)}
 									<button
 										type="button"
 										onclick={() => {
-											if (onSendEmote) onSendEmote(emote);
+											onSendEmote?.(emote);
 											showEmotePicker = false;
 										}}
-										class="px-2 py-1 rounded-lg hover:bg-slate-100 text-xs font-medium text-slate-800 transition-colors whitespace-nowrap cursor-pointer flex-1 sm:flex-initial text-center"
+										class="px-2 py-1 rounded-lg hover:bg-slate-100 text-xs font-medium text-slate-800 transition-colors whitespace-nowrap cursor-pointer flex-1 text-center"
 									>
 										{emote}
 									</button>
@@ -138,8 +111,8 @@
 				{:else if status === 'PLAYING'}
 					<Badge variant="indigo" class="text-[10px] py-0.5 px-2 font-bold">PLAYING</Badge>
 				{:else}
-					<!-- Re-open Results Modal Button -->
 					<button
+						type="button"
 						onclick={onOpenResults}
 						class="px-2.5 py-0.5 rounded-full bg-amber-500 hover:bg-amber-600 text-white text-[10px] font-bold tracking-wide transition-all shadow-xs flex items-center gap-1 cursor-pointer animate-pulse"
 						title="View Victory Results"
@@ -158,7 +131,12 @@
 				<span>{remainingBagCount} tiles left</span>
 			</div>
 
-			{#if secondsRemaining !== null}
+			{#if isChallengePaused}
+				<div class="flex items-center gap-1 px-2 py-0.5 rounded-md font-mono text-[11px] sm:text-xs font-bold border bg-amber-50 text-amber-800 border-amber-200">
+					<span class="text-[10px]">⏸️</span>
+					<span>Paused</span>
+				</div>
+			{:else if secondsRemaining !== null}
 				<div class="flex items-center gap-1 px-2 py-0.5 rounded-md font-mono text-[11px] sm:text-xs font-bold border transition-colors {secondsRemaining <= 15
 					? 'bg-red-50 text-red-700 border-red-200 animate-pulse'
 					: 'bg-slate-100 text-slate-700 border-slate-200'}">
@@ -171,88 +149,46 @@
 
 	<!-- Player Score Cards -->
 	<div class="grid grid-cols-2 lg:grid-cols-1 gap-2">
-		<!-- Player 1 Card -->
-		<div
-			class="relative flex items-center justify-between p-2 md:p-2.5 rounded-xl border transition-all {status === 'FINISHED' && winnerId === p1?.id
-				? 'bg-gradient-to-r from-amber-50 to-amber-100/90 border-amber-400 ring-2 ring-amber-400/80 shadow-xs'
-				: turnPlayerId === p1?.id && status === 'PLAYING'
-					? 'bg-amber-50/90 border-amber-300 ring-2 ring-amber-400/50 shadow-xs'
-					: 'bg-slate-50 border-slate-200'}"
-		>
-			<!-- Emote Speech Bubble -->
-			{#if p1 && activeEmotes[p1.id]}
-				<div class="absolute -top-3.5 left-3 z-20 px-2.5 py-0.5 rounded-full bg-slate-900 text-white text-[11px] font-bold shadow-lg animate-in zoom-in-75 fade-in duration-150 border border-slate-700">
-					{activeEmotes[p1.id]}
-				</div>
-			{/if}
-
-			<div class="flex flex-col min-w-0 pr-1">
-				<div class="flex items-center gap-1">
-					{#if status === 'FINISHED' && winnerId === p1?.id}
-						<span class="text-xs" title="Match Winner">👑</span>
-					{/if}
-					<span class="font-semibold text-xs sm:text-sm text-slate-900 truncate">
-						{p1 ? p1.name : 'Waiting...'} {p1 && p1.id === currentUserId ? '(You)' : ''}
-					</span>
-					{#if p1 && !p1.isConnected && status === 'PLAYING'}
-						<span class="text-[8px] px-1 py-0.2 rounded bg-amber-100 text-amber-800 font-bold">Offline</span>
-					{/if}
-				</div>
-				{#if status === 'FINISHED' && winnerId === p1?.id}
-					<span class="text-[9px] font-extrabold text-amber-900 uppercase tracking-tight">Winner 🏆</span>
-				{:else if turnPlayerId === p1?.id && status === 'PLAYING'}
-					<span class="text-[9px] font-bold text-amber-800 uppercase tracking-tight">Active Turn</span>
+		{#each [p1, p2] as p, idx (p?.id ?? `slot-${idx}`)}
+			<div
+				class="relative flex items-center justify-between p-2 md:p-2.5 rounded-xl border transition-all {status === 'FINISHED' && winnerId === p?.id
+					? 'bg-gradient-to-r from-amber-50 to-amber-100/90 border-amber-400 ring-2 ring-amber-400/80 shadow-xs'
+					: turnPlayerId === p?.id && status === 'PLAYING'
+						? 'bg-amber-50/90 border-amber-300 ring-2 ring-amber-400/50 shadow-xs'
+						: 'bg-slate-50 border-slate-200'}"
+			>
+				{#if p && activeEmotes[p.id]}
+					<div class="absolute -top-3.5 left-3 z-20 px-2.5 py-0.5 rounded-full bg-slate-900 text-white text-[11px] font-bold shadow-lg animate-in zoom-in-75 fade-in duration-150 border border-slate-700">
+						{activeEmotes[p.id]}
+					</div>
 				{/if}
-			</div>
 
-			<div class="flex items-baseline gap-0.5 shrink-0">
-				<span class="text-xl sm:text-2xl font-extrabold text-slate-900 tabular-nums">
-					{p1 ? p1.score : 0}
-				</span>
-				<span class="text-[10px] text-slate-400 font-medium">pts</span>
-			</div>
-		</div>
-
-		<!-- Player 2 Card -->
-		<div
-			class="relative flex items-center justify-between p-2 md:p-2.5 rounded-xl border transition-all {status === 'FINISHED' && winnerId === p2?.id
-				? 'bg-gradient-to-r from-amber-50 to-amber-100/90 border-amber-400 ring-2 ring-amber-400/80 shadow-xs'
-				: turnPlayerId === p2?.id && status === 'PLAYING'
-					? 'bg-amber-50/90 border-amber-300 ring-2 ring-amber-400/50 shadow-xs'
-					: 'bg-slate-50 border-slate-200'}"
-		>
-			<!-- Emote Speech Bubble -->
-			{#if p2 && activeEmotes[p2.id]}
-				<div class="absolute -top-3.5 left-3 z-20 px-2.5 py-0.5 rounded-full bg-slate-900 text-white text-[11px] font-bold shadow-lg animate-in zoom-in-75 fade-in duration-150 border border-slate-700">
-					{activeEmotes[p2.id]}
-				</div>
-			{/if}
-
-			<div class="flex flex-col min-w-0 pr-1">
-				<div class="flex items-center gap-1">
-					{#if status === 'FINISHED' && winnerId === p2?.id}
-						<span class="text-xs" title="Match Winner">👑</span>
+				<div class="flex flex-col min-w-0 pr-1">
+					<div class="flex items-center gap-1">
+						{#if status === 'FINISHED' && winnerId === p?.id}
+							<span class="text-xs" title="Match Winner">👑</span>
+						{/if}
+						<span class="font-semibold text-xs sm:text-sm text-slate-900 truncate">
+							{p ? p.name : 'Waiting...'} {p && p.id === currentUserId ? '(You)' : ''}
+						</span>
+						{#if p && !p.isConnected && status === 'PLAYING'}
+							<span class="text-[9px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-bold">Offline</span>
+						{/if}
+					</div>
+					{#if status === 'FINISHED' && winnerId === p?.id}
+						<span class="text-[9px] font-extrabold text-amber-900 uppercase tracking-tight">Winner 🏆</span>
+					{:else if turnPlayerId === p?.id && status === 'PLAYING'}
+						<span class="text-[9px] font-bold text-amber-800 uppercase tracking-tight">Active Turn</span>
 					{/if}
-					<span class="font-semibold text-xs sm:text-sm text-slate-900 truncate">
-						{p2 ? p2.name : 'Waiting...'} {p2 && p2.id === currentUserId ? '(You)' : ''}
+				</div>
+
+				<div class="flex items-baseline gap-0.5 shrink-0">
+					<span class="text-xl sm:text-2xl font-extrabold text-slate-900 tabular-nums">
+						{p ? p.score : 0}
 					</span>
-					{#if p2 && !p2.isConnected && status === 'PLAYING'}
-						<span class="text-[8px] px-1 py-0.2 rounded bg-amber-100 text-amber-800 font-bold">Offline</span>
-					{/if}
+					<span class="text-[10px] text-slate-500 font-medium">pts</span>
 				</div>
-				{#if status === 'FINISHED' && winnerId === p2?.id}
-					<span class="text-[9px] font-extrabold text-amber-900 uppercase tracking-tight">Winner 🏆</span>
-				{:else if turnPlayerId === p2?.id && status === 'PLAYING'}
-					<span class="text-[9px] font-bold text-amber-800 uppercase tracking-tight">Active Turn</span>
-				{/if}
 			</div>
-
-			<div class="flex items-baseline gap-0.5 shrink-0">
-				<span class="text-xl sm:text-2xl font-extrabold text-slate-900 tabular-nums">
-					{p2 ? p2.score : 0}
-				</span>
-				<span class="text-[10px] text-slate-400 font-medium">pts</span>
-			</div>
-		</div>
+		{/each}
 	</div>
 </div>

@@ -1,10 +1,11 @@
 <script lang="ts">
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
-	import { onMount, onDestroy } from 'svelte';
+	import { onDestroy, untrack } from 'svelte';
 	import type PartySocket from 'partysocket';
 	import type { GameState, PlacedTileMove, ScrabbleTile, ServerMessage } from '$lib/types';
 	import { createEmptyBoard, LETTER_DISTRIBUTION, LETTER_VALUES } from '$lib/engine/board-constants';
+	import { validateAndScoreMove } from '$lib/engine/validator';
 	import { createGameSocket, sendSocketMessage } from '$lib/partykit/client';
 	import {
 		playTilePlaceSound,
@@ -30,14 +31,19 @@
 	import Input from '$lib/components/ui/Input.svelte';
 	import { saveMatchResult } from '$lib/match-history';
 
+	const EMPTY_DICT = new Set<string>();
 	const roomCode = $derived((page.params.code || '').toUpperCase());
 
 	let socket = $state<PartySocket | null>(null);
 	let currentUserId = $state<string>('');
 	let isConnected = $state(false);
+	let hasInitialSync = $state(false);
 	let isAudioMuted = $state(false);
 	let storedPlayerName = $state('Player');
-	
+	let serverClockOffset = $state(0);
+	let secondsRemaining = $state<number | null>(null);
+	let botAutoAddTriggered = $state(false);
+
 	// Translucent floating toast state
 	interface Toast {
 		id: number;
@@ -45,7 +51,9 @@
 		message: string;
 	}
 	let activeToast = $state<Toast | null>(null);
-	let toastTimeout = $state<any>(null);
+	let toastTimeout: ReturnType<typeof setTimeout> | null = null;
+	let draftDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+	const emoteTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
 	// Pending tile placement state for active turn
 	let pendingPlacements = $state<PlacedTileMove[]>([]);
@@ -63,7 +71,7 @@
 	let showPassDialog = $state(false);
 	let showBagInfo = $state(false);
 	let showNameDialog = $state(false);
-	let showGameOverModal = $state(true);
+	let showGameOverModal = $state(false);
 	let tempNewName = $state('');
 
 	// Game state
@@ -84,14 +92,30 @@
 		allowDeadlock: true,
 		challengeMode: false,
 		draftPlacements: [],
+		lastMoveCoords: [],
 		turnStartTime: Date.now(),
 		pendingChallenge: null
 	});
 
 	const currentPlayer = $derived(currentUserId ? gameState.players[currentUserId] : null);
+	const isSpectator = $derived(hasInitialSync && !currentPlayer);
 	const isHost = $derived(currentPlayer?.isHost ?? false);
-	const isMyTurn = $derived(gameState.status === 'PLAYING' && gameState.turnPlayerId === currentUserId);
-	const canStartGame = $derived(isHost && gameState.playerOrder.length === 2 && gameState.status === 'LOBBY');
+	const isMyTurn = $derived(
+		gameState.status === 'PLAYING' &&
+			gameState.turnPlayerId === currentUserId &&
+			!gameState.pendingChallenge
+	);
+	const canStartGame = $derived(
+		isHost && gameState.playerOrder.length === 2 && gameState.status === 'LOBBY'
+	);
+
+	const opponentRackCount = $derived(
+		gameState.playerOrder.reduce(
+			(sum, pid) => (pid !== currentUserId ? sum + (gameState.players[pid]?.rack.length || 0) : sum),
+			0
+		)
+	);
+	const unseenTotalCount = $derived(gameState.remainingBagCount + opponentRackCount);
 
 	// Available rack tiles = player rack minus tiles currently placed as pending on the board
 	const availableRack = $derived.by(() => {
@@ -100,11 +124,11 @@
 		return currentPlayer.rack.filter((t) => !placedIds.has(t.id));
 	});
 
-	// Calculate exact remaining unseen tiles per letter
+	// Calculate remaining unseen tiles lazily only when the pool modal is open
 	const remainingTileCounts = $derived.by(() => {
+		if (!showBagInfo) return {} as Record<string, number>;
 		const counts: Record<string, number> = { ...LETTER_DISTRIBUTION };
 
-		// Subtract all locked board tiles
 		for (const row of gameState.board) {
 			for (const cell of row) {
 				if (cell.tile) {
@@ -116,7 +140,6 @@
 			}
 		}
 
-		// Subtract current player's rack tiles
 		if (currentPlayer) {
 			for (const t of currentPlayer.rack) {
 				const key = t.isBlank ? '_' : t.letter.toUpperCase();
@@ -129,32 +152,19 @@
 		return counts;
 	});
 
-	// Live word & score preview estimation
+	// Accurate client-side geometry & multiplier score preview (dictionary still verified on server)
 	const liveWordPreview = $derived.by(() => {
 		if (pendingPlacements.length === 0) return null;
-
-		const letters = pendingPlacements.map((p) =>
-			p.tile.isBlank ? (p.tile.assignedLetter || '?') : p.tile.letter
-		);
-		const rawScore = pendingPlacements.reduce((sum, p) => sum + (p.tile.isBlank ? 0 : p.tile.value), 0);
-		const bingoAdd = pendingPlacements.length >= 7 ? 50 : 0;
+		const isFirstMove = !gameState.board.some((row) => row.some((cell) => cell.isLocked));
+		const result = validateAndScoreMove(gameState.board, pendingPlacements, EMPTY_DICT, isFirstMove, true);
 
 		return {
-			words: [letters.join('')],
-			score: rawScore + bingoAdd,
-			isValid: true
+			words: result.words.map((w) => w.word),
+			score: result.totalScore,
+			isValid: result.valid,
+			error: result.error,
+			isBingo: result.isBingo
 		};
-	});
-
-	// Broadcast live tile draft to opponent in realtime
-	$effect(() => {
-		if (isMyTurn && socket && isConnected && gameState.status === 'PLAYING') {
-			sendSocketMessage(socket, {
-				type: 'DRAFT_MOVE',
-				placements: pendingPlacements,
-				playerId: currentUserId
-			});
-		}
 	});
 
 	function showToast(message: string, type: 'success' | 'error' | 'warning' | 'info' = 'info') {
@@ -165,9 +175,40 @@
 		}, 3800);
 	}
 
+	function sendOrWarn(msg: Parameters<typeof sendSocketMessage>[1]): boolean {
+		if (!socket || !sendSocketMessage(socket, msg)) {
+			showToast('Not connected to server. Reconnecting...', 'warning');
+			return false;
+		}
+		return true;
+	}
+
+	function scheduleDraftSync(immediate = false) {
+		if (draftDebounceTimer) {
+			clearTimeout(draftDebounceTimer);
+			draftDebounceTimer = null;
+		}
+		if (!isMyTurn || !socket || !isConnected) return;
+
+		const emitDraft = () => {
+			if (socket && isConnected && gameState.status === 'PLAYING' && !gameState.pendingChallenge) {
+				sendSocketMessage(socket, {
+					type: 'DRAFT_MOVE',
+					placements: pendingPlacements
+				});
+			}
+		};
+
+		if (immediate) {
+			emitDraft();
+		} else {
+			draftDebounceTimer = setTimeout(emitDraft, 100);
+		}
+	}
+
 	function handleServerMessage(msg: ServerMessage) {
 		switch (msg.type) {
-			case 'SYNC_STATE':
+			case 'SYNC_STATE': {
 				const myIncoming = msg.state.players[msg.yourPlayerId];
 				if (myIncoming && currentPlayer && currentPlayer.rack.length > 0) {
 					const incomingIds = new Set(myIncoming.rack.map((t) => t.id));
@@ -177,11 +218,24 @@
 					myIncoming.rack = [...preserved, ...newlyDrawn];
 				}
 
+				const prevStatus = gameState.status;
 				gameState = msg.state;
+				hasInitialSync = true;
+
+				if (typeof msg.serverNow === 'number') {
+					serverClockOffset = msg.serverNow - Date.now();
+				}
 				if (msg.yourPlayerId) {
 					currentUserId = msg.yourPlayerId;
 				}
-				if (msg.state.status === 'FINISHED') {
+				if (typeof window !== 'undefined' && msg.yourPlayerId) {
+					sessionStorage.setItem(`scrabble_pid_${roomCode}`, msg.yourPlayerId);
+					if (msg.yourReconnectToken) {
+						sessionStorage.setItem(`scrabble_token_${roomCode}`, msg.yourReconnectToken);
+					}
+				}
+
+				if (msg.state.status === 'FINISHED' && prevStatus !== 'FINISHED') {
 					showGameOverModal = true;
 					const p1Id = msg.state.playerOrder[0];
 					const p2Id = msg.state.playerOrder[1];
@@ -198,17 +252,31 @@
 							winnerName: winner ? winner.name : null,
 							isTie: msg.state.winnerId === null
 						});
-											}
+					}
 				}
-				if (typeof window !== 'undefined' && msg.yourPlayerId) {
-					sessionStorage.setItem(`scrabble_pid_${roomCode}`, msg.yourPlayerId);
-				}
-				if (msg.state.turnPlayerId !== currentUserId) {
+
+				// Reset local turn-scoped UI state when turn ends, game ends, or challenge window opens
+				if (
+					msg.state.status !== 'PLAYING' ||
+					msg.state.turnPlayerId !== currentUserId ||
+					msg.state.pendingChallenge
+				) {
 					pendingPlacements = [];
-				}
-				if (selectedRackTile && !msg.state.players[msg.yourPlayerId]?.rack.some((t) => t.id === selectedRackTile?.id)) {
+					selectedRackTile = null;
+					showBlankDialog = false;
+					pendingBlankCoord = null;
+					showSwapDialog = false;
+					showPassDialog = false;
+				} else if (
+					selectedRackTile &&
+					!msg.state.players[msg.yourPlayerId]?.rack.some((t) => t.id === selectedRackTile?.id)
+				) {
 					selectedRackTile = null;
 				}
+				break;
+			}
+			case 'DRAFT_UPDATE':
+				gameState.draftPlacements = msg.placements;
 				break;
 			case 'ERROR':
 				playErrorSound();
@@ -224,31 +292,39 @@
 				}
 				showToast(msg.message, msg.toastType || 'info');
 				break;
-			case 'EMOTE_EVENT':
+			case 'EMOTE_EVENT': {
 				playEmoteSound();
+				const existingTimer = emoteTimers.get(msg.playerId);
+				if (existingTimer) clearTimeout(existingTimer);
+
 				activeEmotes = { ...activeEmotes, [msg.playerId]: msg.emote };
-				setTimeout(() => {
+				const timer = setTimeout(() => {
 					const copy = { ...activeEmotes };
 					delete copy[msg.playerId];
 					activeEmotes = copy;
+					emoteTimers.delete(msg.playerId);
 				}, 3500);
+				emoteTimers.set(msg.playerId, timer);
 				break;
+			}
 		}
 	}
 
-	let visibilityListener: any = null;
+	// Initialize & re-connect socket cleanly whenever roomCode changes
+	$effect(() => {
+		const code = roomCode;
+		if (!code) return;
 
-	onMount(() => {
-		let playerName = page.url.searchParams.get('name') || '';
-
+		let initialName = page.url.searchParams.get('name') || '';
 		if (typeof window !== 'undefined') {
-			if (!playerName) {
-				playerName = sessionStorage.getItem('scrabble_player_name') || localStorage.getItem('scrabble_player_name') || 'Player';
+			if (!initialName) {
+				initialName =
+					sessionStorage.getItem('scrabble_player_name') ||
+					localStorage.getItem('scrabble_player_name') ||
+					'Player';
 			} else {
-				sessionStorage.setItem('scrabble_player_name', playerName);
+				sessionStorage.setItem('scrabble_player_name', initialName);
 			}
-			storedPlayerName = playerName;
-
 			const savedMute = localStorage.getItem('scrabble_mute');
 			if (savedMute === 'true') {
 				isAudioMuted = true;
@@ -256,52 +332,107 @@
 			}
 		}
 
-		socket = createGameSocket(
-			roomCode,
+		untrack(() => {
+			storedPlayerName = initialName;
+			hasInitialSync = false;
+			isConnected = false;
+			botAutoAddTriggered = false;
+			pendingPlacements = [];
+			selectedRackTile = null;
+			showGameOverModal = false;
+			activeEmotes = {};
+		});
+
+		const newSocket = createGameSocket(
+			code,
 			handleServerMessage,
 			() => {
 				isConnected = true;
-				if (socket) {
-					const activePid = currentUserId || (typeof window !== 'undefined' ? sessionStorage.getItem(`scrabble_pid_${roomCode}`) : '') || undefined;
-					sendSocketMessage(socket, {
-						type: 'JOIN',
-						name: storedPlayerName,
-						playerId: activePid
-					});
-				}
+				const activePid =
+					untrack(() => currentUserId) ||
+					(typeof window !== 'undefined' ? sessionStorage.getItem(`scrabble_pid_${code}`) : '') ||
+					undefined;
+				const token =
+					typeof window !== 'undefined'
+						? sessionStorage.getItem(`scrabble_token_${code}`) || undefined
+						: undefined;
+				sendSocketMessage(newSocket, {
+					type: 'JOIN',
+					name: untrack(() => storedPlayerName),
+					playerId: activePid,
+					reconnectToken: token
+				});
 			},
 			() => {
 				isConnected = false;
 			}
 		);
+		socket = newSocket;
 
-		if (page.url.searchParams.get('bot') === '1') {
-			setTimeout(() => {
-				handleAddBot();
-			}, 700);
-		}
-
-		visibilityListener = () => {
-			if (document.visibilityState === 'visible' && socket) {
-				const activePid = currentUserId || sessionStorage.getItem(`scrabble_pid_${roomCode}`) || undefined;
-				sendSocketMessage(socket, {
-					type: 'JOIN',
-					name: storedPlayerName,
-					playerId: activePid
-				});
+		return () => {
+			newSocket.close();
+			if (draftDebounceTimer) {
+				clearTimeout(draftDebounceTimer);
+				draftDebounceTimer = null;
 			}
 		};
-		document.addEventListener('visibilitychange', visibilityListener);
+	});
+
+	// Reactive one-shot AI bot join once Host state is synced (replaces brittle 700ms timeout)
+	$effect(() => {
+		if (
+			hasInitialSync &&
+			!botAutoAddTriggered &&
+			page.url.searchParams.get('bot') === '1' &&
+			isHost &&
+			gameState.status === 'LOBBY' &&
+			gameState.playerOrder.length === 1
+		) {
+			botAutoAddTriggered = true;
+			handleAddBot();
+		}
+	});
+
+	// Single clock-skew-compensated turn timer countdown (pauses automatically during pendingChallenge)
+	let lastExpiredTurnStart = $state<number>(0);
+
+	$effect(() => {
+		if (
+			gameState.status !== 'PLAYING' ||
+			!gameState.timerDuration ||
+			gameState.timerDuration <= 0 ||
+			gameState.pendingChallenge
+		) {
+			secondsRemaining = null;
+			return;
+		}
+
+		const start = gameState.turnStartTime || Date.now();
+		const duration = gameState.timerDuration;
+		let hasFired = false;
+
+		const updateCountdown = () => {
+			const nowServer = Date.now() + serverClockOffset;
+			const elapsed = Math.floor((nowServer - start) / 1000);
+			const left = Math.max(0, duration - elapsed);
+			secondsRemaining = left;
+
+			if (left === 0 && !hasFired && currentPlayer && !isSpectator) {
+				hasFired = true;
+				handleTimerExpired();
+			}
+		};
+
+		updateCountdown();
+		const interval = setInterval(updateCountdown, 250);
+		return () => clearInterval(interval);
 	});
 
 	onDestroy(() => {
-		if (socket) {
-			socket.close();
-		}
 		if (toastTimeout) clearTimeout(toastTimeout);
-		if (visibilityListener && typeof document !== 'undefined') {
-			document.removeEventListener('visibilitychange', visibilityListener);
-		}
+		if (draftDebounceTimer) clearTimeout(draftDebounceTimer);
+		for (const t of emoteTimers.values()) clearTimeout(t);
+		emoteTimers.clear();
 	});
 
 	function toggleMute() {
@@ -313,61 +444,50 @@
 	}
 
 	function handleSetTimer(seconds: number) {
-		if (!socket || !isHost) return;
-		sendSocketMessage(socket, {
-			type: 'SET_TIMER',
-			seconds,
-			playerId: currentUserId
-		});
+		if (!isHost) return;
+		sendOrWarn({ type: 'SET_TIMER', seconds });
 	}
 
 	function handleSetDeadlock(enabled: boolean) {
-		if (!socket || !isHost) return;
-		sendSocketMessage(socket, {
-			type: 'SET_DEADLOCK',
-			enabled,
-			playerId: currentUserId
-		});
+		if (!isHost) return;
+		sendOrWarn({ type: 'SET_DEADLOCK', enabled });
 	}
 
 	function handleSetChallengeMode(enabled: boolean) {
-		if (!socket || !isHost) return;
-		sendSocketMessage(socket, {
-			type: 'SET_CHALLENGE_MODE',
-			enabled,
-			playerId: currentUserId
-		});
+		if (!isHost) return;
+		sendOrWarn({ type: 'SET_CHALLENGE_MODE', enabled });
 	}
 
 	function handleAddBot() {
-		if (!socket || !isHost) return;
-		sendSocketMessage(socket, {
-			type: 'ADD_BOT',
-			playerId: currentUserId
-		});
+		if (!isHost) return;
+		sendOrWarn({ type: 'ADD_BOT' });
 	}
 
-	let lastExpiredTurnStart = $state<number>(0);
+	function handleRemoveBot() {
+		if (!isHost) return;
+		sendOrWarn({ type: 'REMOVE_BOT' });
+	}
 
 	function handleTimerExpired() {
-		if (!socket || gameState.status !== 'PLAYING' || gameState.timerDuration <= 0) return;
+		if (
+			!socket ||
+			gameState.status !== 'PLAYING' ||
+			gameState.timerDuration <= 0 ||
+			gameState.pendingChallenge ||
+			isSpectator
+		) {
+			return;
+		}
 		if (lastExpiredTurnStart === gameState.turnStartTime) return;
 		lastExpiredTurnStart = gameState.turnStartTime;
 
 		handleRecallAll();
-		sendSocketMessage(socket, {
-			type: 'TIMER_EXPIRED',
-			playerId: currentUserId
-		});
+		sendSocketMessage(socket, { type: 'TIMER_EXPIRED' });
 	}
 
 	function handleSendEmote(emote: string) {
-		if (!socket) return;
-		sendSocketMessage(socket, {
-			type: 'SEND_EMOTE',
-			emote,
-			playerId: currentUserId
-		});
+		if (isSpectator) return;
+		sendOrWarn({ type: 'SEND_EMOTE', emote });
 	}
 
 	function handleOpenNameModal() {
@@ -378,13 +498,7 @@
 	function handleSaveName() {
 		const clean = tempNewName.trim().slice(0, 20);
 		if (!clean) return;
-		if (socket) {
-			sendSocketMessage(socket, {
-				type: 'CHANGE_NAME',
-				name: clean,
-				playerId: currentUserId
-			});
-		}
+		sendOrWarn({ type: 'CHANGE_NAME', name: clean });
 		storedPlayerName = clean;
 		if (typeof window !== 'undefined') {
 			sessionStorage.setItem('scrabble_player_name', clean);
@@ -407,7 +521,7 @@
 		if (!target) return;
 
 		const isBoard = target.closest('.scrabble-board-grid');
-		const isRack = target.closest('.grid-cols-7');
+		const isRack = target.closest('[data-rack]');
 		const isButton = target.closest('button');
 		const isModal = target.closest('.fixed');
 
@@ -416,14 +530,26 @@
 		}
 	}
 
+	function handleWindowKeyDown(e: KeyboardEvent) {
+		if (e.key !== 'Escape') return;
+		if (showMobileLog) showMobileLog = false;
+		else if (showNameDialog) showNameDialog = false;
+		else if (showPassDialog) showPassDialog = false;
+		else if (showBagInfo) showBagInfo = false;
+		else if (showLeaveDialog) showLeaveDialog = false;
+	}
+
 	function handlePlaceTile(row: number, col: number, droppedTile?: ScrabbleTile) {
 		if (!isMyTurn) {
 			playErrorSound();
-			showToast("It's not your turn.", 'error');
+			showToast(
+				gameState.pendingChallenge ? 'Waiting for challenge decision.' : "It's not your turn.",
+				'error'
+			);
 			return;
 		}
 
-		if (gameState.board[row][col].tile !== null && gameState.board[row][col].isLocked) {
+		if (gameState.board[row][col].tile !== null) {
 			return;
 		}
 
@@ -443,10 +569,15 @@
 		playTilePlaceSound();
 		pendingPlacements = [...pendingPlacements, { row, col, tile: tileToPlace }];
 		selectedRackTile = null;
+		scheduleDraftSync();
 	}
 
 	function handleSelectBlankLetter(letter: string) {
-		if (!pendingBlankCoord) return;
+		if (!isMyTurn || !pendingBlankCoord) {
+			showBlankDialog = false;
+			pendingBlankCoord = null;
+			return;
+		}
 		const { row, col, tile } = pendingBlankCoord;
 		const assignedTile: ScrabbleTile = {
 			...tile,
@@ -458,6 +589,7 @@
 		showBlankDialog = false;
 		pendingBlankCoord = null;
 		selectedRackTile = null;
+		scheduleDraftSync();
 	}
 
 	function handleCancelBlank() {
@@ -468,6 +600,7 @@
 	function handleRemovePendingTile(row: number, col: number) {
 		playRecallSound();
 		pendingPlacements = pendingPlacements.filter((p) => !(p.row === row && p.col === col));
+		scheduleDraftSync();
 	}
 
 	function handleRecallAll() {
@@ -476,6 +609,7 @@
 		}
 		pendingPlacements = [];
 		selectedRackTile = null;
+		scheduleDraftSync(true);
 	}
 
 	function handleReorderRack(newRack: ScrabbleTile[]) {
@@ -501,79 +635,80 @@
 	}
 
 	function handlePlayWord() {
-		if (!socket || !isMyTurn || pendingPlacements.length === 0) return;
-		sendSocketMessage(socket, {
+		if (!isMyTurn || pendingPlacements.length === 0 || !liveWordPreview?.isValid) return;
+		sendOrWarn({
 			type: 'PLAY_MOVE',
-			placements: pendingPlacements,
-			playerId: currentUserId
+			placements: pendingPlacements
 		});
 	}
 
 	function handleTriggerPass() {
-		if (!socket || !isMyTurn) return;
+		if (!isMyTurn) return;
 		showPassDialog = true;
 	}
 
 	function handleConfirmPass() {
 		showPassDialog = false;
 		handleRecallAll();
-		if (socket) {
-			sendSocketMessage(socket, { type: 'PASS_TURN', playerId: currentUserId });
-		}
+		sendOrWarn({ type: 'PASS_TURN' });
 	}
 
 	function handleConfirmSwap(tileIds: string[]) {
-		if (!socket || !isMyTurn) return;
+		if (!isMyTurn) return;
 		handleRecallAll();
 		playShuffleSound();
-		sendSocketMessage(socket, {
+		sendOrWarn({
 			type: 'SWAP_TILES',
-			tileIds,
-			playerId: currentUserId
+			tileIds
 		});
 		showSwapDialog = false;
 	}
 
 	function handleAcceptChallenge() {
-		if (!socket || !gameState.pendingChallenge) return;
-		sendSocketMessage(socket, {
-			type: 'ACCEPT_PLAY',
-			playerId: currentUserId
-		});
+		if (!gameState.pendingChallenge) return;
+		sendOrWarn({ type: 'ACCEPT_PLAY' });
 	}
 
 	function handleChallengePlay() {
-		if (!socket || !gameState.pendingChallenge) return;
-		sendSocketMessage(socket, {
-			type: 'CHALLENGE_PLAY',
-			playerId: currentUserId
-		});
+		if (!gameState.pendingChallenge) return;
+		sendOrWarn({ type: 'CHALLENGE_PLAY' });
 	}
 
 	function handleStartGame() {
-		if (!socket || !canStartGame) return;
-		sendSocketMessage(socket, { type: 'START_GAME', playerId: currentUserId });
+		if (!canStartGame) return;
+		sendOrWarn({ type: 'START_GAME' });
 	}
 
 	function handleRestartGame() {
-		if (!socket || !isHost) return;
-		sendSocketMessage(socket, { type: 'RESTART_GAME', playerId: currentUserId });
+		if (!isHost) return;
+		sendOrWarn({ type: 'RESTART_GAME' });
 	}
 
-	function handleCopyLink() {
-		if (typeof window !== 'undefined') {
-			const cleanUrl = `${window.location.origin}/game/${roomCode}`;
-			navigator.clipboard.writeText(cleanUrl);
+	async function handleCopyLink() {
+		if (typeof window === 'undefined') return;
+		const cleanUrl = `${window.location.origin}/game/${roomCode}`;
+		try {
+			await navigator.clipboard.writeText(cleanUrl);
 			showToast('Invite link copied!', 'info');
+		} catch {
+			showToast(`Copy link: ${cleanUrl}`, 'warning');
+		}
+	}
+
+	function handleLogoClick(e: MouseEvent) {
+		if (gameState.status === 'PLAYING' && !isSpectator) {
+			e.preventDefault();
+			showLeaveDialog = true;
 		}
 	}
 
 	function handleConfirmLeave() {
 		if (socket) {
-			sendSocketMessage(socket, { type: 'LEAVE_GAME', playerId: currentUserId });
+			sendSocketMessage(socket, { type: 'LEAVE_GAME' });
 		}
 		if (typeof window !== 'undefined') {
 			sessionStorage.removeItem(`scrabble_pid_${roomCode}`);
+			sessionStorage.removeItem(`scrabble_token_${roomCode}`);
 		}
 		if (socket) {
 			socket.close();
@@ -586,14 +721,18 @@
 	<title>Scrabble Room {roomCode}</title>
 </svelte:head>
 
-<svelte:window onclick={handleGlobalClick} />
+<svelte:window onclick={handleGlobalClick} onkeydown={handleWindowKeyDown} />
 
-<main class="min-h-screen {gameState.status !== 'LOBBY' ? 'lg:h-screen lg:overflow-hidden' : 'overflow-y-auto'} bg-slate-50 flex flex-col p-1.5 sm:p-3 md:p-4 lg:px-6 lg:py-3 select-none transition-colors duration-200">
+<main class="min-h-screen {gameState.status !== 'LOBBY' ? 'lg:h-screen lg:overflow-hidden' : 'overflow-y-auto'} bg-slate-50 flex flex-col p-1.5 sm:p-3 md:p-4 lg:px-6 lg:py-3 transition-colors duration-200">
 	<div class="max-w-6xl w-full mx-auto flex flex-col gap-1.5 sm:gap-2 md:gap-3 flex-1 min-h-0">
-		<!-- Top Bar / Navigation (Ultra compact for mobile) -->
+		<!-- Top Bar / Navigation -->
 		<header class="flex items-center justify-between py-1 px-2 sm:px-3 shrink-0 bg-white/90 backdrop-blur-md rounded-2xl border border-slate-200/80 shadow-2xs">
 			<div class="flex items-center gap-2 min-w-0">
-				<a href="/" class="flex items-center gap-1.5 group cursor-pointer shrink-0">
+				<a
+					href="/"
+					onclick={handleLogoClick}
+					class="flex items-center gap-1.5 group cursor-pointer shrink-0 select-none"
+				>
 					<span class="w-7 h-7 sm:w-8 sm:h-8 rounded-xl bg-gradient-to-b from-amber-50 to-amber-100/90 border border-amber-300/80 shadow-xs flex items-center justify-center font-serif font-bold text-amber-950 text-sm sm:text-base">
 						S
 					</span>
@@ -605,8 +744,12 @@
 
 			<div class="flex items-center gap-1 sm:gap-1.5 shrink-0">
 				<!-- Online Status Dot -->
-				<div class="flex items-center gap-1 px-2 py-1 rounded-full {isConnected ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' : 'bg-amber-50 text-amber-700 border border-amber-200'} text-[11px] font-medium">
-					<span class="w-2 h-2 rounded-full {isConnected ? 'bg-emerald-500 animate-pulse' : 'bg-amber-500'}"></span>
+				<div
+					role="status"
+					aria-label={isConnected ? 'Connected to game server' : 'Connecting to game server'}
+					class="flex items-center gap-1 px-2 py-1 rounded-full {isConnected ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' : 'bg-amber-50 text-amber-700 border border-amber-200'} text-[11px] font-medium"
+				>
+					<span class="w-2 h-2 rounded-full {isConnected ? 'bg-emerald-500 animate-pulse' : 'bg-amber-500 animate-pulse'}"></span>
 					<span class="hidden sm:inline">{isConnected ? 'Online' : 'Connecting'}</span>
 				</div>
 
@@ -617,6 +760,7 @@
 						onclick={() => (showBagInfo = true)}
 						class="h-8 px-2 sm:px-2.5 rounded-xl text-xs font-semibold text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 border border-slate-200/60 transition-colors cursor-pointer flex items-center gap-1 shrink-0 shadow-2xs"
 						title="View unseen tile pool"
+						aria-label="View unseen tile pool, {gameState.remainingBagCount} tiles left in bag"
 					>
 						<span>🎒</span>
 						<span class="text-[11px] font-mono font-bold">{gameState.remainingBagCount}</span>
@@ -630,9 +774,10 @@
 						onclick={() => (showMobileLog = !showMobileLog)}
 						class="lg:hidden h-8 px-2 sm:px-2.5 rounded-xl text-xs font-semibold text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 border border-slate-200/60 transition-colors flex items-center gap-1 cursor-pointer shrink-0 shadow-2xs"
 						title="Game History"
+						aria-label="Open game history, {gameState.moveHistory.length} moves"
 					>
 						<span>📜</span>
-						<span class="text-[10px] font-bold text-slate-600">
+						<span class="text-[10px] font-bold text-slate-700">
 							{gameState.moveHistory.length}
 						</span>
 					</button>
@@ -642,6 +787,8 @@
 				<button
 					type="button"
 					onclick={toggleMute}
+					aria-pressed={isAudioMuted}
+					aria-label={isAudioMuted ? 'Unmute sound effects' : 'Mute sound effects'}
 					class="w-8 h-8 rounded-xl flex items-center justify-center text-xs text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 border border-slate-200/60 transition-colors cursor-pointer shrink-0 shadow-2xs"
 					title={isAudioMuted ? 'Unmute Sound' : 'Mute Sound'}
 				>
@@ -668,6 +815,8 @@
 		<!-- Floating Glassmorphic Toast Notifications -->
 		{#if activeToast}
 			<div
+				role="status"
+				aria-live="polite"
 				class="fixed top-5 left-1/2 -translate-x-1/2 z-50 w-auto max-w-[92%] sm:max-w-md px-4 py-2.5 rounded-2xl shadow-2xl backdrop-blur-md flex items-center justify-between gap-3 animate-in fade-in slide-in-from-top-3 duration-200 pointer-events-auto border transition-all {activeToast.type ===
 				'success'
 					? 'bg-emerald-950/85 text-emerald-100 border-emerald-500/30'
@@ -681,6 +830,8 @@
 					{activeToast.message}
 				</span>
 				<button
+					type="button"
+					aria-label="Dismiss notification"
 					onclick={() => (activeToast = null)}
 					class="opacity-70 hover:opacity-100 font-bold text-xs p-0.5 cursor-pointer"
 				>
@@ -689,8 +840,20 @@
 			</div>
 		{/if}
 
+		<!-- INITIAL SYNC LOADING STATE (prevents Lobby flash on rejoin) -->
+		{#if !hasInitialSync}
+			<div class="flex-1 flex items-center justify-center p-6">
+				<Card class="w-full max-w-sm p-8 text-center flex flex-col items-center gap-3 shadow-md border-slate-200">
+					<div class="w-10 h-10 rounded-xl bg-amber-100 border border-amber-300 flex items-center justify-center font-serif font-bold text-amber-950 text-lg animate-pulse">
+						S
+					</div>
+					<p class="text-sm font-semibold text-slate-800">Joining Room {roomCode}...</p>
+					<p class="text-xs text-slate-500">Syncing board and room state</p>
+				</Card>
+			</div>
+
 		<!-- LOBBY SCREEN -->
-		{#if gameState.status === 'LOBBY'}
+		{:else if gameState.status === 'LOBBY'}
 			<div class="flex-1 flex items-center justify-center py-4 px-2 sm:p-4 md:p-6 w-full overflow-y-auto my-auto">
 				<Card class="w-full max-w-md md:max-w-lg flex flex-col gap-3.5 sm:gap-4 md:gap-5 text-center shadow-lg border-slate-200 p-4 sm:p-6 md:p-8">
 					<div>
@@ -701,13 +864,13 @@
 
 					<!-- Room Code & Copy Link -->
 					<div class="flex items-center justify-center gap-2 p-3.5 bg-slate-50 rounded-xl border border-slate-200">
-						<span class="text-xl md:text-2xl font-mono font-bold tracking-widest text-slate-800">{roomCode}</span>
+						<span class="text-xl md:text-2xl font-mono font-bold tracking-widest text-slate-800 select-all">{roomCode}</span>
 						<Button variant="outline" size="sm" onclick={handleCopyLink} class="md:h-9 md:px-4">
 							Copy Link
 						</Button>
 					</div>
 
-					<!-- Turn Timer Setting (Configurable by Host in Lobby) -->
+					<!-- Turn Timer Setting -->
 					<div class="flex flex-col gap-1.5 text-left p-3 rounded-xl bg-slate-50 border border-slate-200">
 						<div class="flex items-center justify-between">
 							<span class="text-xs font-semibold text-slate-700">Turn Timer</span>
@@ -717,7 +880,7 @@
 						</div>
 						{#if isHost}
 							<div class="grid grid-cols-5 gap-1 pt-1">
-								{#each [0, 60, 90, 120, 180] as sec}
+								{#each [0, 60, 90, 120, 180] as sec (sec)}
 									<button
 										type="button"
 										onclick={() => handleSetTimer(sec)}
@@ -732,11 +895,11 @@
 						{/if}
 					</div>
 
-					<!-- Deadlock / Stalemate Setting (Configurable by Host in Lobby) -->
+					<!-- Deadlock / Stalemate Setting -->
 					<div class="flex flex-col gap-1.5 text-left p-3 rounded-xl bg-slate-50 border border-slate-200">
 						<div class="flex items-center justify-between">
 							<span class="text-xs font-semibold text-slate-700">Deadlock Rule (Stalemate)</span>
-							<span class="text-xs font-bold {gameState.allowDeadlock ? 'text-emerald-700' : 'text-slate-500'}">
+							<span class="text-xs font-bold {gameState.allowDeadlock ? 'text-emerald-700' : 'text-slate-600'}">
 								{gameState.allowDeadlock ? 'Enabled' : 'Disabled'}
 							</span>
 						</div>
@@ -771,7 +934,7 @@
 						</p>
 					</div>
 
-					<!-- Challenge Mode Setting (Configurable by Host in Lobby) -->
+					<!-- Challenge Mode Setting -->
 					<div class="flex flex-col gap-1.5 text-left p-3 rounded-xl bg-slate-50 border border-slate-200">
 						<div class="flex items-center justify-between">
 							<span class="text-xs font-semibold text-slate-700">Word Validation</span>
@@ -803,7 +966,7 @@
 						{/if}
 						<p class="text-[10px] text-slate-500 leading-relaxed pt-1.5 border-t border-slate-200/60 mt-0.5">
 							{#if gameState.challengeMode}
-								<strong class="text-slate-700 font-semibold">Challenge:</strong> Words are placed on the board without auto-checking. Opponent decides whether to Accept or Challenge (-5 pts penalty if valid).
+								<strong class="text-slate-700 font-semibold">Challenge:</strong> Words are placed on the board without auto-checking. Opponent has 30s to Accept or Challenge (-5 pts penalty if valid).
 							{:else}
 								<strong class="text-slate-700 font-semibold">Automatic:</strong> Words are verified immediately against Collins CSW24. Invalid words pass turn automatically (1-strike rule).
 							{/if}
@@ -812,12 +975,12 @@
 
 					<!-- Players in Lobby -->
 					<div class="flex flex-col gap-2">
-						<span class="text-xs font-bold uppercase tracking-wider text-slate-400 text-left">
+						<span class="text-xs font-bold uppercase tracking-wider text-slate-500 text-left">
 							Players ({gameState.playerOrder.length}/2)
 						</span>
 
 						<div class="grid grid-cols-2 gap-2 md:gap-3">
-							{#each [0, 1] as index}
+							{#each [0, 1] as index (index)}
 								{@const pid = gameState.playerOrder[index]}
 								{@const player = pid ? gameState.players[pid] : null}
 								<div class="p-3 md:p-3.5 rounded-xl border flex flex-col items-center justify-center min-h-[70px] md:min-h-[84px] relative {player ? 'bg-white border-slate-300 shadow-2xs' : 'bg-slate-50 border-dashed border-slate-200'}">
@@ -838,6 +1001,15 @@
 													Edit Name
 												</button>
 											{/if}
+											{#if player.isBot && isHost}
+												<button
+													type="button"
+													onclick={handleRemoveBot}
+													class="text-[9px] text-rose-600 hover:text-rose-800 font-semibold underline cursor-pointer"
+												>
+													Remove Bot
+												</button>
+											{/if}
 										</div>
 									{:else}
 										{#if index === 1 && isHost}
@@ -850,7 +1022,7 @@
 												<span>Add AI Bot</span>
 											</button>
 										{:else}
-											<span class="text-xs md:text-sm text-slate-400 italic">Waiting...</span>
+											<span class="text-xs md:text-sm text-slate-500 italic">Waiting...</span>
 										{/if}
 									{/if}
 								</div>
@@ -860,7 +1032,11 @@
 
 					<!-- Host Start Action -->
 					<div class="pt-2">
-						{#if isHost}
+						{#if isSpectator}
+							<div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200 text-xs md:text-sm text-slate-600 font-medium">
+								Room is full — watching as Spectator.
+							</div>
+						{:else if isHost}
 							<Button
 								variant="default"
 								size="lg"
@@ -871,13 +1047,12 @@
 								{gameState.playerOrder.length < 2 ? 'Waiting for Player 2...' : 'Start Game'}
 							</Button>
 						{:else}
-							<div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200 text-xs md:text-sm text-slate-500 font-medium">
+							<div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200 text-xs md:text-sm text-slate-600 font-medium">
 								Waiting for host to start the match...
 							</div>
 						{/if}
 					</div>
-
-					</Card>
+				</Card>
 			</div>
 
 		<!-- GAME PLAYING / FINISHED SCREEN -->
@@ -894,17 +1069,17 @@
 						{currentUserId}
 						status={gameState.status}
 						winnerId={gameState.winnerId}
-						timerDuration={gameState.timerDuration}
-						turnStartTime={gameState.turnStartTime}
+						{secondsRemaining}
+						isChallengePaused={Boolean(gameState.pendingChallenge)}
+						{isSpectator}
 						{activeEmotes}
 						onCopyCode={handleCopyLink}
 						onSendEmote={handleSendEmote}
-						onTimerExpired={handleTimerExpired}
 						onOpenResults={() => (showGameOverModal = true)}
 					/>
 				</div>
 
-				<!-- Board & Rack Column (Transparent full width on Mobile, Card on Desktop) -->
+				<!-- Board & Rack Column -->
 				<div class="lg:col-span-8 flex flex-col items-center justify-between w-full h-auto lg:h-full min-h-0 bg-transparent lg:bg-white border-0 lg:border lg:border-slate-200/90 rounded-none lg:rounded-2xl p-0 lg:p-4 shadow-none lg:shadow-2xs gap-1.5 sm:gap-2.5">
 					<!-- Scrabble 15x15 Board Wrapper -->
 					<div class="w-full flex items-center justify-center lg:flex-1 lg:min-h-0 lg:min-w-0">
@@ -912,29 +1087,36 @@
 							board={gameState.board}
 							{pendingPlacements}
 							draftPlacements={gameState.draftPlacements || []}
+							lastMoveCoords={gameState.lastMoveCoords || []}
 							{isMyTurn}
 							onPlaceTile={handlePlaceTile}
 							onRemovePendingTile={handleRemovePendingTile}
 						/>
 					</div>
 
-					<!-- Rack & Action Controls -->
+					<!-- Rack & Action Controls (hidden for spectators) -->
 					<div class="w-full shrink-0 pt-1 sm:pt-1.5">
-						<Rack
-							rack={availableRack}
-							selectedTileId={selectedRackTile?.id}
-							isTurn={isMyTurn}
-							hasPending={pendingPlacements.length > 0}
-							canSwap={gameState.remainingBagCount >= 7}
-							{liveWordPreview}
-							onSelectTile={handleSelectRackTile}
-							onShuffle={handleShuffleRack}
-							onRecall={handleRecallAll}
-							onOpenSwap={() => (showSwapDialog = true)}
-							onPass={handleTriggerPass}
-							onPlay={handlePlayWord}
-							onReorderRack={handleReorderRack}
-						/>
+						{#if isSpectator}
+							<div class="w-full max-w-[500px] mx-auto px-4 py-3 rounded-xl bg-slate-100 border border-slate-200 text-center text-xs font-semibold text-slate-600">
+								👁️ Spectator Mode — Watching live match
+							</div>
+						{:else}
+							<Rack
+								rack={availableRack}
+								selectedTileId={selectedRackTile?.id}
+								isTurn={isMyTurn}
+								hasPending={pendingPlacements.length > 0}
+								canSwap={gameState.remainingBagCount >= 7}
+								{liveWordPreview}
+								onSelectTile={handleSelectRackTile}
+								onShuffle={handleShuffleRack}
+								onRecall={handleRecallAll}
+								onOpenSwap={() => (showSwapDialog = true)}
+								onPass={handleTriggerPass}
+								onPlay={handlePlayWord}
+								onReorderRack={handleReorderRack}
+							/>
+						{/if}
 					</div>
 				</div>
 
@@ -949,12 +1131,12 @@
 						{currentUserId}
 						status={gameState.status}
 						winnerId={gameState.winnerId}
-						timerDuration={gameState.timerDuration}
-						turnStartTime={gameState.turnStartTime}
+						{secondsRemaining}
+						isChallengePaused={Boolean(gameState.pendingChallenge)}
+						{isSpectator}
 						{activeEmotes}
 						onCopyCode={handleCopyLink}
 						onSendEmote={handleSendEmote}
-						onTimerExpired={handleTimerExpired}
 						onOpenResults={() => (showGameOverModal = true)}
 					/>
 
@@ -975,14 +1157,19 @@
 			onclick={() => (showMobileLog = false)}
 		>
 			<div
+				role="dialog"
+				tabindex="-1"
+				aria-modal="true"
+				aria-labelledby="mobile-log-title"
 				class="bg-white rounded-t-2xl sm:rounded-2xl max-w-md md:max-w-lg w-full p-4 md:p-6 max-h-[75vh] flex flex-col gap-3 shadow-2xl animate-in slide-in-from-bottom duration-200"
 				onclick={(e) => e.stopPropagation()}
 			>
 				<div class="flex items-center justify-between pb-2 border-b border-slate-100">
-					<h3 class="font-bold text-sm md:text-base text-slate-800">Game History</h3>
+					<h3 id="mobile-log-title" class="font-bold text-sm md:text-base text-slate-800">Game History</h3>
 					<button
+						type="button"
 						onclick={() => (showMobileLog = false)}
-						class="text-xs md:text-sm font-semibold text-slate-500 hover:text-slate-900 p-1 cursor-pointer"
+						class="text-xs md:text-sm font-semibold text-slate-600 hover:text-slate-900 p-1 cursor-pointer"
 					>
 						Done
 					</button>
@@ -1003,32 +1190,44 @@
 			onclick={() => (showNameDialog = false)}
 		>
 			<div
-				class="bg-white rounded-2xl p-6 max-w-sm w-full shadow-2xl border border-slate-200 flex flex-col gap-4"
+				role="dialog"
+				tabindex="-1"
+				aria-modal="true"
+				aria-labelledby="name-dialog-title"
+				class="bg-white rounded-2xl p-6 max-w-sm w-full shadow-2xl border border-slate-200 animate-in fade-in zoom-in-95"
 				onclick={(e) => e.stopPropagation()}
 			>
-				<div>
-					<h3 class="text-lg font-bold text-slate-900">Change Player Name</h3>
-					<p class="text-xs text-slate-500 mt-1">Enter your new display name for this match.</p>
-				</div>
+				<form
+					onsubmit={(e) => {
+						e.preventDefault();
+						handleSaveName();
+					}}
+					class="flex flex-col gap-4"
+				>
+					<div>
+						<h3 id="name-dialog-title" class="text-lg font-bold text-slate-900">Change Player Name</h3>
+						<p class="text-xs text-slate-500 mt-1">Enter your new display name for this match.</p>
+					</div>
 
-				<div class="flex flex-col gap-1.5">
-					<label for="newName" class="text-xs font-semibold uppercase tracking-wider text-slate-600">New Name</label>
-					<Input
-						id="newName"
-						bind:value={tempNewName}
-						placeholder="Enter your name..."
-						maxlength={20}
-					/>
-				</div>
+					<div class="flex flex-col gap-1.5">
+						<label for="newName" class="text-xs font-semibold uppercase tracking-wider text-slate-600">New Name</label>
+						<Input
+							id="newName"
+							bind:value={tempNewName}
+							placeholder="Enter your name..."
+							maxlength={20}
+						/>
+					</div>
 
-				<div class="flex items-center justify-end gap-2 pt-2">
-					<Button variant="outline" size="sm" onclick={() => (showNameDialog = false)}>
-						Cancel
-					</Button>
-					<Button variant="default" size="sm" onclick={handleSaveName} disabled={!tempNewName.trim()}>
-						Save Name
-					</Button>
-				</div>
+					<div class="flex items-center justify-end gap-2 pt-2">
+						<Button variant="outline" size="sm" onclick={() => (showNameDialog = false)}>
+							Cancel
+						</Button>
+						<Button type="submit" variant="default" size="sm" disabled={!tempNewName.trim()}>
+							Save Name
+						</Button>
+					</div>
+				</form>
 			</div>
 		</div>
 	{/if}
@@ -1042,11 +1241,15 @@
 			onclick={() => (showPassDialog = false)}
 		>
 			<div
-				class="bg-white rounded-2xl p-6 max-w-sm w-full shadow-2xl border border-slate-200 flex flex-col gap-4 text-center"
+				role="dialog"
+				tabindex="-1"
+				aria-modal="true"
+				aria-labelledby="pass-dialog-title"
+				class="bg-white rounded-2xl p-6 max-w-sm w-full shadow-2xl border border-slate-200 flex flex-col gap-4 text-center animate-in fade-in zoom-in-95"
 				onclick={(e) => e.stopPropagation()}
 			>
 				<div>
-					<h3 class="text-lg font-bold text-slate-900">Pass Turn?</h3>
+					<h3 id="pass-dialog-title" class="text-lg font-bold text-slate-900">Pass Turn?</h3>
 					<p class="text-xs text-slate-500 mt-1">Are you sure you want to pass your turn? You will score 0 points this turn.</p>
 				</div>
 
@@ -1071,33 +1274,46 @@
 			onclick={() => (showBagInfo = false)}
 		>
 			<div
-				class="bg-white rounded-2xl p-4 sm:p-6 max-w-lg w-full shadow-2xl border border-slate-200 flex flex-col gap-3.5 max-h-[85vh] overflow-y-auto"
+				role="dialog"
+				tabindex="-1"
+				aria-modal="true"
+				aria-labelledby="bag-dialog-title"
+				class="bg-white rounded-2xl p-4 sm:p-6 max-w-lg w-full shadow-2xl border border-slate-200 flex flex-col gap-3.5 max-h-[85vh] overflow-y-auto animate-in fade-in zoom-in-95"
 				onclick={(e) => e.stopPropagation()}
 			>
 				<div class="flex items-center justify-between pb-2 border-b border-slate-100">
 					<div>
-						<h3 class="font-bold text-sm md:text-base text-slate-900">Unseen Tile Pool</h3>
-						<p class="text-[11px] text-slate-500 mt-0.5">{gameState.remainingBagCount} tiles remaining in bag (excluding your rack)</p>
+						<h3 id="bag-dialog-title" class="font-bold text-sm md:text-base text-slate-900">Unseen Tile Pool</h3>
+						<p class="text-[11px] text-slate-500 mt-0.5">
+							{unseenTotalCount} unseen tiles ({gameState.remainingBagCount} in bag + {opponentRackCount} on opponent's rack)
+						</p>
 					</div>
-					<button onclick={() => (showBagInfo = false)} class="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-500 flex items-center justify-center text-xs font-bold cursor-pointer">✕</button>
+					<button
+						type="button"
+						aria-label="Close unseen tile pool"
+						onclick={() => (showBagInfo = false)}
+						class="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center text-xs font-bold cursor-pointer"
+					>
+						✕
+					</button>
 				</div>
 
 				<div class="grid grid-cols-4 sm:grid-cols-7 gap-1.5 py-1 text-center">
-					{#each Object.entries(LETTER_DISTRIBUTION) as [letter, totalCount]}
+					{#each Object.entries(LETTER_DISTRIBUTION) as [letter, totalCount] (letter)}
 						{@const val = LETTER_VALUES[letter] || 0}
 						{@const remaining = remainingTileCounts[letter] ?? 0}
 						{@const isDepleted = remaining === 0}
 						<div class="p-2 rounded-xl border flex flex-col items-center justify-between transition-all {isDepleted
 							? 'bg-slate-50 border-slate-200/60 opacity-40'
 							: 'bg-gradient-to-b from-amber-50 to-amber-100/70 border-amber-300 shadow-2xs'}">
-							<div class="flex items-center justify-between w-full text-[10px] text-slate-400 font-medium">
+							<div class="flex items-center justify-between w-full text-[10px] text-slate-500 font-medium">
 								<span>{val}pt</span>
-								<span class="text-[9px] font-bold {isDepleted ? 'text-slate-400' : 'text-amber-800'}">{remaining}/{totalCount}</span>
+								<span class="text-[9px] font-bold {isDepleted ? 'text-slate-500' : 'text-amber-800'}">{remaining}/{totalCount}</span>
 							</div>
-							<span class="font-bold text-base sm:text-lg {isDepleted ? 'text-slate-400 line-through' : 'text-amber-950'} font-serif my-0.5">
+							<span class="font-bold text-base sm:text-lg {isDepleted ? 'text-slate-500 line-through' : 'text-amber-950'} font-serif my-0.5">
 								{letter === '_' ? '★' : letter}
 							</span>
-							<span class="text-[9px] font-semibold {isDepleted ? 'text-slate-400' : 'text-amber-800'}">
+							<span class="text-[9px] font-semibold {isDepleted ? 'text-slate-500' : 'text-amber-800'}">
 								{isDepleted ? 'Out' : `${remaining} left`}
 							</span>
 						</div>
@@ -1120,11 +1336,15 @@
 			onclick={() => (showLeaveDialog = false)}
 		>
 			<div
-				class="bg-white rounded-2xl p-6 max-w-sm w-full shadow-2xl border border-slate-200 flex flex-col gap-4 text-center"
+				role="dialog"
+				tabindex="-1"
+				aria-modal="true"
+				aria-labelledby="leave-dialog-title"
+				class="bg-white rounded-2xl p-6 max-w-sm w-full shadow-2xl border border-slate-200 flex flex-col gap-4 text-center animate-in fade-in zoom-in-95"
 				onclick={(e) => e.stopPropagation()}
 			>
 				<div>
-					<h3 class="text-lg font-bold text-slate-900">Leave Game?</h3>
+					<h3 id="leave-dialog-title" class="text-lg font-bold text-slate-900">Leave Game?</h3>
 					<p class="text-xs text-slate-500 mt-1">Are you sure you want to leave this game session and return to the main menu?</p>
 				</div>
 
@@ -1165,7 +1385,8 @@
 	<ChallengeDialog
 		isOpen={Boolean(gameState.pendingChallenge)}
 		pendingChallenge={gameState.pendingChallenge || null}
-		isChallenger={Boolean(gameState.pendingChallenge && gameState.pendingChallenge.playerId !== currentUserId)}
+		isChallenger={Boolean(gameState.pendingChallenge && gameState.pendingChallenge.challengerId === currentUserId)}
+		{serverClockOffset}
 		onAccept={handleAcceptChallenge}
 		onChallenge={handleChallengePlay}
 	/>
