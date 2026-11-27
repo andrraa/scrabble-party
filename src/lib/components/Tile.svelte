@@ -10,6 +10,7 @@
 		isSelected = false,
 		isOpponentDraft = false,
 		isUnverified = false,
+		isLastMove = false,
 		size = 'normal', // 'small' | 'normal' | 'board'
 		class: className = '',
 		onclick
@@ -20,6 +21,7 @@
 		isSelected?: boolean;
 		isOpponentDraft?: boolean;
 		isUnverified?: boolean;
+		isLastMove?: boolean;
 		size?: 'small' | 'normal' | 'board';
 		class?: string;
 		onclick?: () => void;
@@ -35,25 +37,22 @@
 
 	const isWildcard = $derived(tile.isBlank);
 
-	const rootClasses = $derived(
-		twMerge(
-			clsx(
-				'relative select-none flex items-center justify-center font-bold tracking-tight rounded-md transition-all duration-100 touch-manipulation',
-				// Size styles
-				size === 'board' && 'w-full h-full text-[clamp(11.5px,3.6vw,19px)] leading-none font-bold',
-				size === 'normal' && 'w-full max-w-[46px] sm:max-w-[54px] md:max-w-[62px] aspect-[4/5] text-[clamp(14px,2.5vw,22px)] shadow-xs cursor-pointer',
-				size === 'small' && 'w-6 h-7 md:w-7 md:h-8 text-xs shadow-2xs',
-				// State appearances
-				isLocked && 'bg-[#fcf8f2] text-amber-950 border border-[#d9cbb7]',
-				isPending && 'bg-amber-100 text-amber-900 border-2 border-amber-500 ring-2 ring-amber-300/70 scale-[1.03] shadow-md z-10',
-				isOpponentDraft && 'bg-indigo-50 text-indigo-950 border-2 border-indigo-500 ring-2 ring-indigo-300/80 scale-[1.02] shadow-md z-10 animate-pulse',
-				isUnverified && 'bg-amber-50 text-amber-950 border-2 border-dashed border-amber-500 ring-2 ring-amber-300/70 scale-[1.02] shadow-md z-10 animate-pulse',
-				!isLocked && !isPending && !isOpponentDraft && !isUnverified && 'bg-[#fdfbf7] text-amber-950 border border-[#e2d5c3] active:scale-95 shadow-xs hover:border-amber-400',
-				isSelected && 'ring-2 ring-amber-600 border-amber-600 -translate-y-2 shadow-lg bg-amber-50 z-20 scale-105',
-				className
-			)
-		)
-	);
+	const rootClasses = $derived.by(() => {
+		const base = clsx(
+			'relative select-none flex items-center justify-center font-bold tracking-tight rounded-md transition-transform duration-100 touch-manipulation',
+			size === 'board' && 'w-full h-full text-[clamp(11.5px,3.6vw,19px)] leading-none font-bold',
+			size === 'normal' && 'w-full max-w-[46px] sm:max-w-[54px] md:max-w-[62px] aspect-[4/5] text-[clamp(14px,2.5vw,22px)] shadow-xs cursor-pointer',
+			size === 'small' && 'w-6 h-7 md:w-7 md:h-8 text-xs shadow-2xs',
+			isLocked && !isLastMove && 'bg-[#fcf8f2] text-amber-950 border border-[#d9cbb7]',
+			isLocked && isLastMove && 'bg-[#fef9ec] text-amber-950 border-2 border-emerald-500/80 ring-1 ring-emerald-400/50',
+			isPending && 'bg-amber-100 text-amber-900 border-2 border-amber-500 ring-2 ring-amber-300/70 scale-[1.03] shadow-md z-10',
+			isOpponentDraft && 'bg-indigo-50 text-indigo-950 border-2 border-indigo-500 ring-2 ring-indigo-300/80 scale-[1.02] shadow-md z-10 animate-pulse',
+			isUnverified && 'bg-amber-50 text-amber-950 border-2 border-dashed border-amber-500 ring-2 ring-amber-300/70 scale-[1.02] shadow-md z-10 animate-pulse',
+			!isLocked && !isPending && !isOpponentDraft && !isUnverified && 'bg-[#fdfbf7] text-amber-950 border border-[#e2d5c3] active:scale-95 shadow-xs hover:border-amber-400',
+			isSelected && 'ring-2 ring-amber-600 border-amber-600 -translate-y-2 shadow-lg bg-amber-50 z-20 scale-105'
+		);
+		return className ? twMerge(base, className) : base;
+	});
 </script>
 
 <!-- svelte-ignore a11y_click_events_have_key_events -->
