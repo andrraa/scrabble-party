@@ -14,7 +14,6 @@
 		isLastMove = false,
 		isTarget = false,
 		onPlace,
-		onDropTile,
 		onRemove
 	}: {
 		cell: BoardCell;
@@ -25,7 +24,6 @@
 		isLastMove?: boolean;
 		isTarget?: boolean;
 		onPlace?: (row: number, col: number) => void;
-		onDropTile?: (e: DragEvent, row: number, col: number) => void;
 		onRemove?: (row: number, col: number) => void;
 	} = $props();
 
@@ -86,13 +84,6 @@
 		return `${coord}, ${multText}`;
 	});
 
-	function handleDragOver(e: DragEvent) {
-		e.preventDefault();
-		if (e.dataTransfer) {
-			e.dataTransfer.dropEffect = 'move';
-		}
-	}
-
 	function handleCellClick() {
 		if (isPending && onRemove) {
 			onRemove(row, col);
@@ -113,17 +104,18 @@
 	role="button"
 	tabindex={isPending || !tileToRender ? 0 : -1}
 	aria-label={ariaLabel}
+	data-board-cell
+	data-row={row}
+	data-col={col}
 	class={clsx(
 		'relative border flex items-center justify-center aspect-square transition-colors duration-75 p-[0.5px] select-none touch-manipulation focus-visible:outline-2 focus-visible:outline-amber-600 focus-visible:z-30',
 		cellColorClass,
-		isTarget && 'ring-2 ring-blue-500 ring-inset bg-blue-100',
+		isTarget && !tileToRender && 'ring-2 ring-blue-500 ring-inset bg-blue-100',
 		!tileToRender && 'active:bg-slate-200 cursor-pointer',
 		isPending && 'cursor-pointer'
 	)}
 	onclick={handleCellClick}
 	onkeydown={handleKeyDown}
-	ondragover={handleDragOver}
-	ondrop={(e) => onDropTile?.(e, row, col)}
 >
 	{#if tileToRender}
 		<Tile

@@ -1,7 +1,31 @@
 <script lang="ts">
+	import { tick } from 'svelte';
 	import type { ScrabbleTile } from '../types';
+	import { reorderRack } from '../engine/rack-utils';
 	import Tile from './Tile.svelte';
 	import Button from './ui/Button.svelte';
+
+	const DRAG_THRESHOLD_PX = 6;
+	const RACK_VERTICAL_TOLERANCE_PX = 28;
+	const TOUCH_GHOST_Y_OFFSET_PX = 24;
+
+	interface DragState {
+		pointerId: number;
+		pointerType: string;
+		tile: ScrabbleTile;
+		originIndex: number;
+		startX: number;
+		startY: number;
+		currentX: number;
+		currentY: number;
+		width: number;
+		height: number;
+		offsetX: number;
+		offsetY: number;
+		isDragging: boolean;
+		hoverRackIndex: number | null;
+		hoverBoardCell: { row: number; col: number } | null;
+	}
 
 	let {
 		rack,
@@ -16,7 +40,9 @@
 		onOpenSwap,
 		onPass,
 		onPlay,
-		onReorderRack
+		onReorderRack,
+		onDropTileOnBoard,
+		onDragHoverCell
 	}: {
 		rack: ScrabbleTile[];
 		selectedTileId?: string | null;
@@ -31,65 +57,195 @@
 		onPass: () => void;
 		onPlay: () => void;
 		onReorderRack?: (newRack: ScrabbleTile[]) => void;
+		onDropTileOnBoard?: (row: number, col: number, tile: ScrabbleTile) => void;
+		onDragHoverCell?: (cell: { row: number; col: number } | null) => void;
 	} = $props();
 
-	let draggedRackIdx = $state<number | null>(null);
+	let rackEl = $state<HTMLDivElement | null>(null);
+	let dragState = $state<DragState | null>(null);
+	let suppressNextClick = false;
+	let suppressTimer: ReturnType<typeof setTimeout> | null = null;
 
-	function handleDragStart(e: DragEvent, tile: ScrabbleTile, index: number) {
-		draggedRackIdx = index;
-		if (e.dataTransfer) {
-			e.dataTransfer.setData('application/json', JSON.stringify(tile));
-			e.dataTransfer.setData('text/rack-index', index.toString());
-			e.dataTransfer.effectAllowed = 'move';
+	const isPointerActive = $derived(dragState !== null);
+
+	const previewRack = $derived.by(() => {
+		if (dragState?.isDragging && dragState.hoverRackIndex !== null) {
+			return reorderRack(rack, dragState.originIndex, dragState.hoverRackIndex);
 		}
-		if (selectedTileId !== tile.id) {
-			onSelectTile(tile);
-		}
+		return rack;
+	});
+
+	function clearDragState() {
+		dragState = null;
+		onDragHoverCell?.(null);
 	}
 
-	function handleRackSlotDrop(e: DragEvent, targetIdx: number) {
-		e.preventDefault();
-		const fromRackIdxStr = e.dataTransfer?.getData('text/rack-index');
-		if (fromRackIdxStr !== undefined && fromRackIdxStr !== '') {
-			const fromIdx = parseInt(fromRackIdxStr, 10);
-			if (!isNaN(fromIdx) && fromIdx !== targetIdx && onReorderRack) {
-				const newRack = [...rack];
-				const [moved] = newRack.splice(fromIdx, 1);
-				if (moved) {
-					const insertIdx = Math.min(targetIdx, newRack.length);
-					newRack.splice(insertIdx, 0, moved);
-					onReorderRack(newRack);
-				}
+	function setHoverCell(next: { row: number; col: number } | null) {
+		if (!dragState) return;
+		const prev = dragState.hoverBoardCell;
+		if (prev?.row === next?.row && prev?.col === next?.col) return;
+		dragState.hoverBoardCell = next;
+		onDragHoverCell?.(next);
+	}
+
+	function handleTilePointerDown(e: PointerEvent, tile: ScrabbleTile, index: number) {
+		if (e.pointerType === 'mouse' && e.button !== 0) return;
+		if (dragState) return;
+
+		const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+		dragState = {
+			pointerId: e.pointerId,
+			pointerType: e.pointerType,
+			tile,
+			originIndex: index,
+			startX: e.clientX,
+			startY: e.clientY,
+			currentX: e.clientX,
+			currentY: e.clientY,
+			width: rect.width,
+			height: rect.height,
+			offsetX: e.clientX - rect.left,
+			offsetY: e.clientY - rect.top,
+			isDragging: false,
+			hoverRackIndex: index,
+			hoverBoardCell: null
+		};
+	}
+
+	function handleWindowPointerMove(e: PointerEvent) {
+		if (!dragState || e.pointerId !== dragState.pointerId) return;
+
+		dragState.currentX = e.clientX;
+		dragState.currentY = e.clientY;
+
+		if (!dragState.isDragging) {
+			const dist = Math.hypot(e.clientX - dragState.startX, e.clientY - dragState.startY);
+			if (dist < DRAG_THRESHOLD_PX) return;
+			dragState.isDragging = true;
+			if (selectedTileId) {
+				onSelectTile(null);
 			}
 		}
-		draggedRackIdx = null;
-		onSelectTile(null);
+
+		e.preventDefault();
+
+		const rackRect = rackEl?.getBoundingClientRect();
+		const insideRack =
+			rackRect &&
+			e.clientX >= rackRect.left - 12 &&
+			e.clientX <= rackRect.right + 12 &&
+			e.clientY >= rackRect.top - RACK_VERTICAL_TOLERANCE_PX &&
+			e.clientY <= rackRect.bottom + RACK_VERTICAL_TOLERANCE_PX;
+
+		if (insideRack && rackRect) {
+			const ratio = (e.clientX - rackRect.left) / Math.max(1, rackRect.width);
+			const slotIdx = Math.max(0, Math.min(rack.length - 1, Math.floor(ratio * 7)));
+			dragState.hoverRackIndex = slotIdx;
+			setHoverCell(null);
+			return;
+		}
+
+		dragState.hoverRackIndex = null;
+
+		if (!isTurn) {
+			setHoverCell(null);
+			return;
+		}
+
+		const hitY =
+			dragState.pointerType === 'touch' ? e.clientY - TOUCH_GHOST_Y_OFFSET_PX : e.clientY;
+		const el = document.elementFromPoint(e.clientX, hitY)?.closest<HTMLElement>('[data-board-cell]');
+		if (el) {
+			const row = Number(el.dataset.row);
+			const col = Number(el.dataset.col);
+			if (Number.isInteger(row) && Number.isInteger(col)) {
+				setHoverCell({ row, col });
+				return;
+			}
+		}
+
+		setHoverCell(null);
 	}
 
-	function handleRackSlotDragOver(e: DragEvent) {
-		e.preventDefault();
-		if (e.dataTransfer) {
-			e.dataTransfer.dropEffect = 'move';
+	function handleWindowPointerUp(e: PointerEvent) {
+		if (!dragState || e.pointerId !== dragState.pointerId) return;
+
+		const snapshot = {
+			isDragging: dragState.isDragging,
+			originIndex: dragState.originIndex,
+			hoverRackIndex: dragState.hoverRackIndex,
+			hoverBoardCell: dragState.hoverBoardCell,
+			tile: dragState.tile
+		};
+		clearDragState();
+
+		if (!snapshot.isDragging) return;
+
+		suppressNextClick = true;
+		if (suppressTimer) clearTimeout(suppressTimer);
+		suppressTimer = setTimeout(() => {
+			suppressNextClick = false;
+			suppressTimer = null;
+		}, 0);
+
+		if (snapshot.hoverRackIndex !== null && snapshot.hoverRackIndex !== snapshot.originIndex) {
+			onReorderRack?.(reorderRack(rack, snapshot.originIndex, snapshot.hoverRackIndex));
+		} else if (snapshot.hoverBoardCell && isTurn) {
+			onDropTileOnBoard?.(snapshot.hoverBoardCell.row, snapshot.hoverBoardCell.col, snapshot.tile);
 		}
 	}
+
+	function handleWindowPointerCancel(e: PointerEvent) {
+		if (!dragState || e.pointerId !== dragState.pointerId) return;
+		clearDragState();
+	}
+
+	function handleWindowBlur() {
+		if (dragState) clearDragState();
+	}
+
+	$effect(() => {
+		if (!isPointerActive) return;
+
+		window.addEventListener('pointermove', handleWindowPointerMove, { passive: false });
+		window.addEventListener('pointerup', handleWindowPointerUp);
+		window.addEventListener('pointercancel', handleWindowPointerCancel);
+		window.addEventListener('blur', handleWindowBlur);
+
+		return () => {
+			window.removeEventListener('pointermove', handleWindowPointerMove);
+			window.removeEventListener('pointerup', handleWindowPointerUp);
+			window.removeEventListener('pointercancel', handleWindowPointerCancel);
+			window.removeEventListener('blur', handleWindowBlur);
+		};
+	});
+
+	$effect(() => {
+		if (!dragState) return;
+		const activeId = dragState.tile.id;
+		if (!rack.some((t) => t.id === activeId)) {
+			clearDragState();
+		}
+	});
+
+	$effect(() => {
+		return () => {
+			if (suppressTimer) clearTimeout(suppressTimer);
+		};
+	});
 
 	function handleEmptySlotClick(targetIdx: number) {
 		if (selectedTileId && onReorderRack) {
 			const fromIdx = rack.findIndex((t) => t.id === selectedTileId);
 			if (fromIdx !== -1) {
-				const newRack = [...rack];
-				const [moved] = newRack.splice(fromIdx, 1);
-				if (moved) {
-					const insertIdx = Math.min(targetIdx, newRack.length);
-					newRack.splice(insertIdx, 0, moved);
-					onReorderRack(newRack);
-				}
+				onReorderRack(reorderRack(rack, fromIdx, targetIdx));
 				onSelectTile(null);
 			}
 		}
 	}
 
 	function handleTileClick(tile: ScrabbleTile) {
+		if (suppressNextClick) return;
 		if (selectedTileId === tile.id) {
 			onSelectTile(null);
 		} else {
@@ -97,47 +253,60 @@
 		}
 	}
 
-	function handleTileKeyDown(e: KeyboardEvent, tile: ScrabbleTile) {
+	async function handleTileKeyDown(e: KeyboardEvent, tile: ScrabbleTile, index: number) {
 		if (e.key === 'Enter' || e.key === ' ') {
 			e.preventDefault();
 			handleTileClick(tile);
+			return;
+		}
+
+		if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && onReorderRack) {
+			const nextIdx = index + (e.key === 'ArrowLeft' ? -1 : 1);
+			if (nextIdx < 0 || nextIdx >= rack.length) return;
+			e.preventDefault();
+			onReorderRack(reorderRack(rack, index, nextIdx));
+			await tick();
+			rackEl?.querySelector<HTMLElement>(`[data-rack-tile-index="${nextIdx}"]`)?.focus();
 		}
 	}
 </script>
 
 <div class="flex flex-col items-center gap-1 sm:gap-1.5 w-full max-w-full sm:max-w-[500px] mx-auto">
-	<!-- Fixed 7-Slot Tile Rack Stand (Tap to select, Drag to place/reorder) -->
+	<!-- Fixed 7-Slot Tile Rack Stand (Tap to select, Drag to reorder or place) -->
 	<div
+		bind:this={rackEl}
 		data-rack
 		class="grid grid-cols-7 gap-1 sm:gap-1.5 md:gap-2 px-2 sm:px-3 py-1.5 sm:py-2 bg-[#4a3525] rounded-xl shadow-inner border border-[#3b2a1d] w-full items-center justify-items-center min-h-[48px] sm:min-h-[56px] md:min-h-[64px]"
 	>
 		{#each Array(7) as _, index (index)}
-			{@const tile = rack[index]}
-			<!-- svelte-ignore a11y_no_static_element_interactions -->
-			<div
-				class="w-full flex items-center justify-center aspect-[4/5] rounded-md transition-colors duration-75"
-				ondragover={handleRackSlotDragOver}
-				ondrop={(e) => handleRackSlotDrop(e, index)}
-			>
+			{@const tile = previewRack[index]}
+			{@const isDraggedSlot = Boolean(dragState?.isDragging && tile && tile.id === dragState.tile.id)}
+			<div class="w-full flex items-center justify-center aspect-[4/5] rounded-md transition-colors duration-75">
 				{#if tile}
-					<div
-						role="button"
-						tabindex="0"
-						aria-label={tile.isBlank ? 'Blank wildcard tile' : `Tile ${tile.letter}, ${tile.value} points`}
-						aria-pressed={selectedTileId === tile.id}
-						draggable="true"
-						ondragstart={(e) => handleDragStart(e, tile, index)}
-						ondragend={() => { draggedRackIdx = null; }}
-						onkeydown={(e) => handleTileKeyDown(e, tile)}
-						class="w-full h-full flex items-center justify-center cursor-grab active:cursor-grabbing rounded-md focus-visible:outline-2 focus-visible:outline-amber-400"
-					>
-						<Tile
-							{tile}
-							size="normal"
-							isSelected={selectedTileId === tile.id}
-							onclick={() => handleTileClick(tile)}
-						/>
-					</div>
+					{#if isDraggedSlot}
+						<div
+							aria-hidden="true"
+							class="w-full max-w-[46px] sm:max-w-[54px] md:max-w-[62px] aspect-[4/5] rounded-md border-2 border-dashed border-amber-400/70 bg-[#3a281a]/70"
+						></div>
+					{:else}
+						<div
+							role="button"
+							tabindex="0"
+							data-rack-tile-index={index}
+							aria-label={`${tile.isBlank ? 'Blank wildcard tile' : `Tile ${tile.letter}, ${tile.value} points`}. Drag or use left and right arrows to reorder`}
+							aria-pressed={selectedTileId === tile.id}
+							onpointerdown={(e) => handleTilePointerDown(e, tile, index)}
+							onkeydown={(e) => handleTileKeyDown(e, tile, index)}
+							class="w-full h-full flex items-center justify-center cursor-grab active:cursor-grabbing rounded-md touch-none select-none focus-visible:outline-2 focus-visible:outline-amber-400"
+						>
+							<Tile
+								{tile}
+								size="normal"
+								isSelected={selectedTileId === tile.id}
+								onclick={() => handleTileClick(tile)}
+							/>
+						</div>
+					{/if}
 				{:else}
 					<button
 						type="button"
@@ -150,6 +319,24 @@
 			</div>
 		{/each}
 	</div>
+
+	{#if dragState?.isDragging}
+		{@const ghostTop =
+			dragState.currentY -
+			dragState.offsetY -
+			(dragState.pointerType === 'touch' ? TOUCH_GHOST_Y_OFFSET_PX : 0)}
+		<div
+			aria-hidden="true"
+			class="fixed pointer-events-none z-50"
+			style="left: {dragState.currentX - dragState.offsetX}px; top: {ghostTop}px; width: {dragState.width}px; height: {dragState.height}px;"
+		>
+			<Tile
+				tile={dragState.tile}
+				size="normal"
+				class="max-w-none w-full h-full scale-105 shadow-xl ring-2 ring-amber-400/90 opacity-95"
+			/>
+		</div>
+	{/if}
 
 	<!-- Fixed-Height Live Preview Sub-row -->
 	<div class="h-5 w-full flex items-center justify-between px-1.5 text-xs font-semibold overflow-hidden">
@@ -176,9 +363,9 @@
 		{:else}
 			<div class="text-[10px] sm:text-[11px] text-slate-500 font-normal italic truncate">
 				{#if isTurn}
-					Tap or drag tiles onto the board
+					Drag tiles to arrange rack or place on board
 				{:else}
-					Waiting for opponent's turn...
+					Waiting for opponent — drag or shuffle rack to plan
 				{/if}
 			</div>
 		{/if}
@@ -192,6 +379,7 @@
 				variant="outline"
 				size="sm"
 				onclick={onShuffle}
+				disabled={rack.length < 2}
 				title="Shuffle Rack"
 				class="text-[11px] sm:text-xs px-2.5 sm:px-3 h-8 sm:h-9 rounded-lg font-medium"
 			>

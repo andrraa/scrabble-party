@@ -10,6 +10,7 @@
 		draftPlacements = [],
 		lastMoveCoords = [],
 		isMyTurn = true,
+		dragTargetCell = null,
 		onPlaceTile,
 		onRemovePendingTile
 	}: {
@@ -18,6 +19,7 @@
 		draftPlacements?: PlacedTileMove[];
 		lastMoveCoords?: { row: number; col: number }[];
 		isMyTurn?: boolean;
+		dragTargetCell?: { row: number; col: number } | null;
 		onPlaceTile: (row: number, col: number, tile?: ScrabbleTile) => void;
 		onRemovePendingTile: (row: number, col: number) => void;
 	} = $props();
@@ -43,19 +45,6 @@
 		}
 		return set;
 	});
-
-	function handleDropTile(e: DragEvent, r: number, c: number) {
-		e.preventDefault();
-		const rawData = e.dataTransfer?.getData('application/json');
-		if (!rawData) return;
-
-		try {
-			const tile = JSON.parse(rawData) as ScrabbleTile;
-			onPlaceTile(r, c, tile);
-		} catch (err) {
-			console.error('Invalid tile drop payload', err);
-		}
-	}
 </script>
 
 <div class="flex items-center justify-center select-none w-full lg:h-full lg:flex-1 lg:min-h-0 lg:[container-type:size]">
@@ -91,8 +80,8 @@
 							pendingTile={activeInfo?.tile || null}
 							isOpponentDraft={activeInfo?.isOpponentDraft || false}
 							isLastMove={lastMoveSet.has(key)}
+							isTarget={dragTargetCell?.row === r && dragTargetCell?.col === c}
 							onPlace={onPlaceTile}
-							onDropTile={handleDropTile}
 							onRemove={onRemovePendingTile}
 						/>
 					{/each}

@@ -5,6 +5,7 @@
 	import type PartySocket from 'partysocket';
 	import type { GameState, PlacedTileMove, ScrabbleTile, ServerMessage } from '$lib/types';
 	import { createEmptyBoard, LETTER_DISTRIBUTION, LETTER_VALUES } from '$lib/engine/board-constants';
+	import { mergeReorderedRack, shuffleRack } from '$lib/engine/rack-utils';
 	import { validateAndScoreMove } from '$lib/engine/validator';
 	import { createGameSocket, sendSocketMessage } from '$lib/partykit/client';
 	import {
@@ -58,6 +59,7 @@
 	// Pending tile placement state for active turn
 	let pendingPlacements = $state<PlacedTileMove[]>([]);
 	let selectedRackTile = $state<ScrabbleTile | null>(null);
+	let dragTargetCell = $state<{ row: number; col: number } | null>(null);
 
 	// Active Emotes mapping per player
 	let activeEmotes = $state<Record<string, string>>({});
@@ -263,6 +265,7 @@
 				) {
 					pendingPlacements = [];
 					selectedRackTile = null;
+					dragTargetCell = null;
 					showBlankDialog = false;
 					pendingBlankCoord = null;
 					showSwapDialog = false;
@@ -339,6 +342,7 @@
 			botAutoAddTriggered = false;
 			pendingPlacements = [];
 			selectedRackTile = null;
+			dragTargetCell = null;
 			showGameOverModal = false;
 			activeEmotes = {};
 		});
@@ -612,26 +616,24 @@
 		scheduleDraftSync(true);
 	}
 
-	function handleReorderRack(newRack: ScrabbleTile[]) {
+	function applyRackOrder(newRack: ScrabbleTile[]) {
 		if (!currentUserId || !gameState.players[currentUserId]) return;
 		const player = gameState.players[currentUserId];
-		const newIds = new Set(newRack.map((t) => t.id));
-		const notInNewRack = player.rack.filter((t) => !newIds.has(t.id));
 		gameState.players[currentUserId] = {
 			...player,
-			rack: [...newRack, ...notInNewRack]
+			rack: mergeReorderedRack(player.rack, newRack)
 		};
 	}
 
+	function handleReorderRack(newRack: ScrabbleTile[]) {
+		applyRackOrder(newRack);
+		playTilePlaceSound();
+	}
+
 	function handleShuffleRack() {
-		if (!currentPlayer) return;
+		if (!currentPlayer || availableRack.length < 2) return;
 		playShuffleSound();
-		const shuffled = [...availableRack];
-		for (let i = shuffled.length - 1; i > 0; i--) {
-			const j = Math.floor(Math.random() * (i + 1));
-			[shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
-		}
-		handleReorderRack(shuffled);
+		applyRackOrder(shuffleRack(availableRack));
 	}
 
 	function handlePlayWord() {
@@ -1089,6 +1091,7 @@
 							draftPlacements={gameState.draftPlacements || []}
 							lastMoveCoords={gameState.lastMoveCoords || []}
 							{isMyTurn}
+							{dragTargetCell}
 							onPlaceTile={handlePlaceTile}
 							onRemovePendingTile={handleRemovePendingTile}
 						/>
@@ -1115,6 +1118,8 @@
 								onPass={handleTriggerPass}
 								onPlay={handlePlayWord}
 								onReorderRack={handleReorderRack}
+								onDropTileOnBoard={handlePlaceTile}
+								onDragHoverCell={(cell) => (dragTargetCell = cell)}
 							/>
 						{/if}
 					</div>
