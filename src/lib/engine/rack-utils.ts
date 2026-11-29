@@ -31,6 +31,24 @@ export function reorderRack(rack: ScrabbleTile[], fromIndex: number, toIndex: nu
 	return next;
 }
 
+/** Swap two tiles on the rack by index without mutating the input array. */
+export function swapRackTiles(rack: ScrabbleTile[], indexA: number, indexB: number): ScrabbleTile[] {
+	if (
+		rack.length <= 1 ||
+		indexA < 0 ||
+		indexB < 0 ||
+		indexA >= rack.length ||
+		indexB >= rack.length ||
+		indexA === indexB
+	) {
+		return [...rack];
+	}
+
+	const next = [...rack];
+	[next[indexA], next[indexB]] = [next[indexB], next[indexA]];
+	return next;
+}
+
 /**
  * Fisher-Yates shuffle that guarantees a different order when >= 2 tiles exist
  * (by visible letter if distinct letters exist, otherwise by tile id).

@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { tick } from 'svelte';
 	import type { ScrabbleTile } from '../types';
-	import { reorderRack } from '../engine/rack-utils';
+	import { reorderRack, swapRackTiles } from '../engine/rack-utils';
 	import Tile from './Tile.svelte';
 	import Button from './ui/Button.svelte';
 
@@ -244,19 +244,27 @@
 		}
 	}
 
-	function handleTileClick(tile: ScrabbleTile) {
+	function handleTileClick(tile: ScrabbleTile, index: number) {
 		if (suppressNextClick) return;
 		if (selectedTileId === tile.id) {
 			onSelectTile(null);
-		} else {
-			onSelectTile(tile);
+			return;
 		}
+		if (selectedTileId && onReorderRack) {
+			const selectedIdx = rack.findIndex((t) => t.id === selectedTileId);
+			if (selectedIdx !== -1 && selectedIdx !== index) {
+				onReorderRack(swapRackTiles(rack, selectedIdx, index));
+				onSelectTile(null);
+				return;
+			}
+		}
+		onSelectTile(tile);
 	}
 
 	async function handleTileKeyDown(e: KeyboardEvent, tile: ScrabbleTile, index: number) {
 		if (e.key === 'Enter' || e.key === ' ') {
 			e.preventDefault();
-			handleTileClick(tile);
+			handleTileClick(tile, index);
 			return;
 		}
 
@@ -297,13 +305,13 @@
 							aria-pressed={selectedTileId === tile.id}
 							onpointerdown={(e) => handleTilePointerDown(e, tile, index)}
 							onkeydown={(e) => handleTileKeyDown(e, tile, index)}
-							class="w-full h-full flex items-center justify-center cursor-grab active:cursor-grabbing rounded-md touch-none select-none focus-visible:outline-2 focus-visible:outline-amber-400"
+							class="w-full h-full flex items-center justify-center cursor-grab active:cursor-grabbing rounded-md touch-none select-none focus-visible:outline-2 focus-visible:outline-amber-400 {selectedTileId && selectedTileId !== tile.id ? 'hover:ring-2 hover:ring-amber-300/80' : ''}"
 						>
 							<Tile
 								{tile}
 								size="normal"
 								isSelected={selectedTileId === tile.id}
-								onclick={() => handleTileClick(tile)}
+								onclick={() => handleTileClick(tile, index)}
 							/>
 						</div>
 					{/if}
@@ -362,10 +370,16 @@
 			{/if}
 		{:else}
 			<div class="text-[10px] sm:text-[11px] text-slate-500 font-normal italic truncate">
-				{#if isTurn}
-					Drag tiles to arrange rack or place on board
+				{#if selectedTileId}
+					{#if isTurn}
+						Tap another rack tile to swap, or tap a board cell to place
+					{:else}
+						Tap another rack tile to swap positions
+					{/if}
+				{:else if isTurn}
+					Drag or tap two rack tiles to arrange, or place on board
 				{:else}
-					Waiting for opponent — drag or shuffle rack to plan
+					Waiting for opponent — drag, tap-swap, or shuffle rack
 				{/if}
 			</div>
 		{/if}

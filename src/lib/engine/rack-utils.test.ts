@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { mergeReorderedRack, reorderRack, shuffleRack } from './rack-utils';
+import { mergeReorderedRack, reorderRack, shuffleRack, swapRackTiles } from './rack-utils';
 import type { ScrabbleTile } from '../types';
 
 const makeTile = (id: string, letter: string, value = 1, isBlank = false): ScrabbleTile => ({
@@ -130,6 +130,37 @@ describe('mergeReorderedRack', () => {
 		assert.deepEqual(
 			merged.map((t) => t.id),
 			['3', '1', '2', '4']
+		);
+	});
+});
+
+describe('swapRackTiles', () => {
+	const sample = [makeTile('1', 'A'), makeTile('2', 'B'), makeTile('3', 'C')];
+
+	it('swaps two tiles without mutating the original array', () => {
+		const swapped = swapRackTiles(sample, 0, 2);
+		assert.deepEqual(
+			swapped.map((t) => t.id),
+			['3', '2', '1']
+		);
+		assert.deepEqual(
+			sample.map((t) => t.id),
+			['1', '2', '3']
+		);
+	});
+
+	it('returns a copy unchanged for same-index or out-of-bounds indices', () => {
+		assert.deepEqual(
+			swapRackTiles(sample, 1, 1).map((t) => t.id),
+			['1', '2', '3']
+		);
+		assert.deepEqual(
+			swapRackTiles(sample, -1, 1).map((t) => t.id),
+			['1', '2', '3']
+		);
+		assert.deepEqual(
+			swapRackTiles(sample, 0, 5).map((t) => t.id),
+			['1', '2', '3']
 		);
 	});
 });
