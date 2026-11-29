@@ -217,4 +217,41 @@ describe('ScrabbleServer security & state machine', () => {
 		assert.equal(server.state.playerOrder.length, 0);
 		assert.equal(server.state.players['bot_ai'], undefined);
 	});
+
+	it('reclaims original seat instead of spectator when rejoining with playerId and reconnectToken', () => {
+		const { server, connectClient } = createHarness();
+		serversToCleanup.push(server);
+
+		const p1 = connectClient('c1');
+		const p2 = connectClient('c2');
+		p1.send({ type: 'JOIN', name: 'Alice' });
+		p2.send({ type: 'JOIN', name: 'Bob' });
+		p1.send({ type: 'START_GAME' });
+
+		const p1SyncBefore = p1.lastSync()!;
+		const p1Id = p1SyncBefore.yourPlayerId;
+		const p1Token = p1SyncBefore.yourReconnectToken!;
+		const p1RackIds = p1SyncBefore.state.players[p1Id].rack.map((t) => t.id);
+
+		// Simulate navigating back / closing tab (socket closes without LEAVE_GAME)
+		server.onClose(p1.conn);
+		assert.equal(server.state.players[p1Id].isConnected, false);
+
+		// Rejoin on a fresh connection using persisted playerId & reconnectToken
+		const p1Rejoined = connectClient('c1-rejoin');
+		p1Rejoined.send({
+			type: 'JOIN',
+			name: 'Alice',
+			playerId: p1Id,
+			reconnectToken: p1Token
+		});
+
+		const rejoinSync = p1Rejoined.lastSync()!;
+		assert.equal(rejoinSync.yourPlayerId, p1Id);
+		assert.equal(server.state.players[p1Id].isConnected, true);
+		assert.deepEqual(
+			rejoinSync.state.players[p1Id].rack.map((t) => t.id),
+			p1RackIds
+		);
+	});
 });

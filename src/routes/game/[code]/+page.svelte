@@ -31,6 +31,7 @@
 	import Badge from '$lib/components/ui/Badge.svelte';
 	import Input from '$lib/components/ui/Input.svelte';
 	import { saveMatchResult } from '$lib/match-history';
+	import { loadRoomSession, saveRoomSession, clearRoomSession } from '$lib/room-session';
 
 	const EMPTY_DICT = new Set<string>();
 	const roomCode = $derived((page.params.code || '').toUpperCase());
@@ -230,11 +231,8 @@
 				if (msg.yourPlayerId) {
 					currentUserId = msg.yourPlayerId;
 				}
-				if (typeof window !== 'undefined' && msg.yourPlayerId) {
-					sessionStorage.setItem(`scrabble_pid_${roomCode}`, msg.yourPlayerId);
-					if (msg.yourReconnectToken) {
-						sessionStorage.setItem(`scrabble_token_${roomCode}`, msg.yourReconnectToken);
-					}
+				if (typeof window !== 'undefined' && msg.yourPlayerId && !msg.yourPlayerId.startsWith('spec_')) {
+					saveRoomSession(roomCode, msg.yourPlayerId, msg.yourReconnectToken);
 				}
 
 				if (msg.state.status === 'FINISHED' && prevStatus !== 'FINISHED') {
@@ -337,6 +335,7 @@
 
 		untrack(() => {
 			storedPlayerName = initialName;
+			currentUserId = '';
 			hasInitialSync = false;
 			isConnected = false;
 			botAutoAddTriggered = false;
@@ -352,14 +351,11 @@
 			handleServerMessage,
 			() => {
 				isConnected = true;
+				const saved = typeof window !== 'undefined' ? loadRoomSession(code) : null;
+				const currentPid = untrack(() => currentUserId);
 				const activePid =
-					untrack(() => currentUserId) ||
-					(typeof window !== 'undefined' ? sessionStorage.getItem(`scrabble_pid_${code}`) : '') ||
-					undefined;
-				const token =
-					typeof window !== 'undefined'
-						? sessionStorage.getItem(`scrabble_token_${code}`) || undefined
-						: undefined;
+					(currentPid && !currentPid.startsWith('spec_') ? currentPid : undefined) || saved?.playerId;
+				const token = saved?.reconnectToken;
 				sendSocketMessage(newSocket, {
 					type: 'JOIN',
 					name: untrack(() => storedPlayerName),
@@ -704,13 +700,21 @@
 		}
 	}
 
-	function handleConfirmLeave() {
+	function handleReturnToMenu() {
+		showLeaveDialog = false;
 		if (socket) {
+			socket.close();
+		}
+		goto('/');
+	}
+
+	function handleConfirmLeave() {
+		showLeaveDialog = false;
+		if (socket && !isSpectator && gameState.status !== 'FINISHED') {
 			sendSocketMessage(socket, { type: 'LEAVE_GAME' });
 		}
 		if (typeof window !== 'undefined') {
-			sessionStorage.removeItem(`scrabble_pid_${roomCode}`);
-			sessionStorage.removeItem(`scrabble_token_${roomCode}`);
+			clearRoomSession(roomCode);
 		}
 		if (socket) {
 			socket.close();
@@ -1348,19 +1352,42 @@
 				class="bg-white rounded-2xl p-6 max-w-sm w-full shadow-2xl border border-slate-200 flex flex-col gap-4 text-center animate-in fade-in zoom-in-95"
 				onclick={(e) => e.stopPropagation()}
 			>
-				<div>
-					<h3 id="leave-dialog-title" class="text-lg font-bold text-slate-900">Leave Game?</h3>
-					<p class="text-xs text-slate-500 mt-1">Are you sure you want to leave this game session and return to the main menu?</p>
-				</div>
+				{#if gameState.status === 'PLAYING' && !isSpectator}
+					<div>
+						<h3 id="leave-dialog-title" class="text-lg font-bold text-slate-900">Leave Match?</h3>
+						<p class="text-xs text-slate-500 mt-1">
+							Go back to the menu to rejoin later with code <span class="font-mono font-bold text-slate-700">{roomCode}</span>, or forfeit to end the match now.
+						</p>
+					</div>
 
-				<div class="flex items-center justify-center gap-2 pt-2">
-					<Button variant="outline" size="sm" onclick={() => (showLeaveDialog = false)} class="flex-1">
-						Cancel
-					</Button>
-					<Button variant="destructive" size="sm" onclick={handleConfirmLeave} class="flex-1">
-						Leave Match
-					</Button>
-				</div>
+					<div class="flex flex-col gap-2 pt-1">
+						<Button variant="default" size="sm" onclick={handleReturnToMenu} class="w-full">
+							Back to Menu
+						</Button>
+						<div class="flex items-center justify-center gap-2">
+							<Button variant="outline" size="sm" onclick={() => (showLeaveDialog = false)} class="flex-1">
+								Cancel
+							</Button>
+							<Button variant="destructive" size="sm" onclick={handleConfirmLeave} class="flex-1">
+								Forfeit Match
+							</Button>
+						</div>
+					</div>
+				{:else}
+					<div>
+						<h3 id="leave-dialog-title" class="text-lg font-bold text-slate-900">Leave Room?</h3>
+						<p class="text-xs text-slate-500 mt-1">Are you sure you want to leave this game session and return to the main menu?</p>
+					</div>
+
+					<div class="flex items-center justify-center gap-2 pt-2">
+						<Button variant="outline" size="sm" onclick={() => (showLeaveDialog = false)} class="flex-1">
+							Cancel
+						</Button>
+						<Button variant="destructive" size="sm" onclick={handleConfirmLeave} class="flex-1">
+							Leave Room
+						</Button>
+					</div>
+				{/if}
 			</div>
 		</div>
 	{/if}
