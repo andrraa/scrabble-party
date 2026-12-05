@@ -48,8 +48,8 @@
 			isPending && 'bg-amber-100 text-amber-900 border-2 border-amber-500 ring-2 ring-amber-300/70 scale-[1.03] shadow-md z-10',
 			isOpponentDraft && 'bg-indigo-50 text-indigo-950 border-2 border-indigo-500 ring-2 ring-indigo-300/80 scale-[1.02] shadow-md z-10 animate-pulse',
 			isUnverified && 'bg-amber-50 text-amber-950 border-2 border-dashed border-amber-500 ring-2 ring-amber-300/70 scale-[1.02] shadow-md z-10 animate-pulse',
-			!isLocked && !isPending && !isOpponentDraft && !isUnverified && 'bg-[#fdfbf7] text-amber-950 border border-[#e2d5c3] active:scale-95 shadow-xs hover:border-amber-400',
-			isSelected && 'ring-2 ring-amber-600 border-amber-600 -translate-y-2 shadow-lg bg-amber-50 z-20 scale-105'
+			!isLocked && !isPending && !isOpponentDraft && !isUnverified && !isSelected && 'bg-[#fdfbf7] text-amber-950 border border-[#e2d5c3] active:scale-95 shadow-xs hover:border-amber-400',
+			isSelected && 'bg-amber-50 text-amber-950 border border-amber-600 ring-2 ring-amber-600 -translate-y-2 shadow-lg z-20 scale-105 active:scale-95'
 		);
 		return className ? twMerge(base, className) : base;
 	});

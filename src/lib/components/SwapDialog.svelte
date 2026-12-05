@@ -75,14 +75,14 @@
 				</p>
 			</div>
 
-			<div class="flex items-center justify-center gap-2 py-4 bg-slate-50 rounded-xl border border-slate-100 min-h-[80px]">
+			<div class="flex items-center justify-center gap-1.5 sm:gap-2 px-2 sm:px-3 py-4 bg-slate-50 rounded-xl border border-slate-100 min-h-[80px]">
 				{#each rack as tile (tile.id)}
 					<button
 						type="button"
 						aria-pressed={selectedIds.includes(tile.id)}
 						aria-label={tile.isBlank ? 'Select blank tile to swap' : `Select ${tile.letter} tile to swap`}
 						onclick={() => toggleTile(tile.id)}
-						class="cursor-pointer rounded-md focus-visible:outline-2 focus-visible:outline-amber-600"
+						class="flex-1 min-w-0 max-w-[46px] sm:max-w-[54px] md:max-w-[62px] cursor-pointer rounded-md focus-visible:outline-2 focus-visible:outline-amber-600"
 					>
 						<Tile
 							{tile}
